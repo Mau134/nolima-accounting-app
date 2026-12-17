@@ -333,6 +333,7 @@ class App:
         self.current = None
         self.update_banner()
         self.show_page("Dashboard")
+        self._start_prebuild()
         if getattr(self.books, "using_default_password", False):
             self.root.after(500, self.force_password_change)
         self.root.after(4000, self.start_update_checks)
@@ -422,25 +423,66 @@ class App:
         info(self.root, "This module is not included in your licence package.\n\nUpgrade to Business or Enterprise: "
                         f"call {C.VENDOR_PHONE} or email {C.VENDOR_EMAIL}.")
 
+    def _add_page(self, name):
+        cls = next(c for n, c, _ in NAV if n == name)
+        self.pages[name] = cls(self.container, self)
+        return self.pages[name]
+
     def show_page(self, name):
         if name not in self.pages:
-            cls = next(c for n, c, _ in NAV if n == name)
-            self.pages[name] = cls(self.container, self)
+            self._add_page(name)
         for n, p in self.pages.items():
-            p.pack_forget()
+            if n != name:
+                p.pack_forget()
         self.pages[name].pack(fill="both", expand=True)
         self.current = name
         self._paint_nav()
-        self.current = name
         try:
-            self.pages[name].refresh()
+            self._refresh_page(self.pages[name])
         except AccError as exc:
             error(self.root, exc)
+
+    def _refresh_page(self, page, force=False):
+        """Reload a page's data, unless nothing has changed since it was last loaded (switching back to a
+        page is then instant). Settings always reloads: it also shows the licence, which is not in the books."""
+        stamp = self.books.change_stamp()
+        if force or getattr(page, "_stamp", None) != stamp or isinstance(page, P.SettingsPage):
+            page._stamp = None
+            page.refresh()
+            page._stamp = stamp
 
     def refresh(self):
         self.update_banner()
         if self.current:
-            self.pages[self.current].refresh()
+            self._refresh_page(self.pages[self.current], force=True)
+
+    def _start_prebuild(self):
+        """Build the other pages one at a time while the program is idle after sign-in, so the first visit
+        to each page is instant instead of waiting for it to be built."""
+        token = self._session = object()
+        tried = set()
+
+        def step():
+            if token is not self._session or not self.books:
+                return
+            try:
+                if not self.container.winfo_exists():
+                    return
+                st = self.lic_status()
+            except Exception:
+                return
+            for name, cls, module in NAV:
+                if name in self.pages or name in tried or (module and not st.has(module)):
+                    continue
+                tried.add(name)
+                try:
+                    self._refresh_page(self._add_page(name))
+                except Exception:
+                    pass        # it is built as usual when opened
+                self.root.after(250, lambda: self.root.after_idle(step))
+                return
+
+        self.root.after(1500, lambda: self.root.after_idle(step))
 
     def open_dialog(self, cls, *args):
         try:
@@ -496,12 +538,14 @@ class App:
                 self.company_screen()
 
     def sign_out(self):
+        self._session = None        # stops building pages in the background
         if self.books:
             self.books.close()
         self.books = None
         self.company_screen()
 
     def restore_backup(self, backup_file):
+        self._session = None
         path = self.books.path
         self.books.close()
         try:

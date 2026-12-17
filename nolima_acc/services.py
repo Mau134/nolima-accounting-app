@@ -2029,6 +2029,15 @@ class Books:
                 p.unlink()
         shutil.copy2(backup_file, company_path)
 
+    def change_stamp(self):
+        """A value that changes whenever the books change - by this program, or by another user of the same
+        company file - or the day changes. Screens use it to skip reloading data that has not changed."""
+        try:
+            other = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        except sqlite3.Error:
+            other = None
+        return self.conn.total_changes, other, date.today().isoformat(), self.username
+
     def close(self):
         try:
             self.conn.commit()

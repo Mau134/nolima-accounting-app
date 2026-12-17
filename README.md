@@ -72,7 +72,7 @@ are added and nothing existing is changed.
    - It creates your signing key in `%USERPROFILE%\NolimaLicenseVault\` and writes the matching
      public key into `nolima_acc/license_pubkey.py`.
    - **Back up the vault folder** (flash disk + cloud). Lose it and you cannot renew existing customers.
-3. Build the installer: double-click `build\build_windows.bat` → `Output\NolimaAccounting-Setup-1.4.6.exe`
+3. Build the installer: double-click `build\build_windows.bat` → `Output\NolimaAccounting-Setup-1.4.7.exe`
    (or let GitHub build it; see **INSTALL.md**, which also covers installing at customers and moving to a new PC)
 
 Commit `license_pubkey.py` to GitHub; never commit the vault folder.

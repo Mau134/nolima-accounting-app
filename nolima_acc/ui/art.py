@@ -57,6 +57,24 @@ def rounded(w, h, r, fill, outline=None, width=1, shadow=0, shadow_alpha=40):
     return img.resize((w + pad, h + pad), Image.LANCZOS)
 
 
+def stretch9(img, b, W, H):
+    """Enlarge a 9-slice image (corners b px) to W x H by stretching its uniform middle strips.
+    Tk tiles the middle of an image element to fill a widget; a large middle means a handful of tiles
+    instead of thousands, which makes big panels much quicker to draw."""
+    w, h = img.size
+    mx, my = w // 2, h // 2
+    out = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    for (x0, y0, x1, y1), (dx, dy) in (((0, 0, b, b), (0, 0)), ((w - b, 0, w, b), (W - b, 0)),
+                                       ((0, h - b, b, h), (0, H - b)), ((w - b, h - b, w, h), (W - b, H - b))):
+        out.paste(img.crop((x0, y0, x1, y1)), (dx, dy))
+    out.paste(img.crop((mx, 0, mx + 1, b)).resize((W - 2 * b, b)), (b, 0))
+    out.paste(img.crop((mx, h - b, mx + 1, h)).resize((W - 2 * b, b)), (b, H - b))
+    out.paste(img.crop((0, my, b, my + 1)).resize((b, H - 2 * b)), (0, b))
+    out.paste(img.crop((w - b, my, w, my + 1)).resize((b, H - 2 * b)), (W - b, b))
+    out.paste(img.crop((mx, my, mx + 1, my + 1)).resize((W - 2 * b, H - 2 * b)), (b, b))
+    return out
+
+
 # ---------------------------------------------------------------- glyphs
 def _glyph(d, name, s, col):
     """Draw a simple line icon filling an s x s area (already supersampled)."""
@@ -193,7 +211,9 @@ def install_skins(style, C):
             ("Spinbox.downarrow", {"side": "bottom", "sticky": "e"})]}),
         ("Spinbox.padding", {"sticky": "nsew", "children": [("Spinbox.textarea", {"sticky": "nsew"})]})]})])
 
-    panel = photo(rounded(64, 64, 16, "#FFFFFF", "#E3E9F0", shadow=6, shadow_alpha=28))
+    # drawn small, then enlarged: see stretch9 (a 64 px panel tiled over a full page was the main cause
+    # of slow page switching)
+    panel = photo(stretch9(rounded(64, 64, 16, "#FFFFFF", "#E3E9F0", shadow=6, shadow_alpha=28), 24, 800, 800))
     style.element_create("Panel.bg", "image", panel, border=24, sticky="nsew")
     style.layout("Panel.TFrame", [("Panel.bg", {"sticky": "nsew"})])
 

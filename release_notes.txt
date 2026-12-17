@@ -1,5 +1,12 @@
-Nolima Accounting 1.4.6
+Nolima Accounting 1.4.7
 
+- Much faster moving between pages: pages open 3 to 4 times quicker. The white page panels were
+  being redrawn from thousands of small pieces; they are now drawn in a few.
+- Pages are prepared in the background right after you sign in, so the first visit to each is quick.
+- Coming back to a page, or to the Invoices / Receipts / Customers / Quotations tabs, no longer
+  reloads the lists unless something has changed.
+
+Also in this update (from 1.4.6):
 - Edit documents after they have been sent: select an invoice, receipt or quotation (or a supplier bill
   or payment) and click "Edit". Fix what you need and save; it keeps the same number, so you can send it
   out again. The books, stock and any receipts already applied are updated automatically, and every

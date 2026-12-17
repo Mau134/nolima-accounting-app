@@ -405,12 +405,20 @@ class DocumentsPage(Page):
                                 on_double=lambda i: self.print_quote(), money_cols=["tot"])
             self.quotes.pack(fill="both", expand=True)
         self.tabs = nb
-        nb.bind("<<TabChanged>>", lambda e: self.refresh())
+        self._tab_stamps = {}
+        nb.bind("<<TabChanged>>", lambda e: self._tab_changed())
+
+    def _tab_changed(self):
+        # switching tabs reloads only if something changed since that tab was last loaded
+        if self._tab_stamps.get(self.tabs.index or 0) != self.books.change_stamp():
+            self.refresh()
 
     def refresh(self):
         # only the visible tab is reloaded: fewer queries, faster page
         i = self.tabs.index or 0
+        stamp = self.books.change_stamp()
         [self.refresh_docs, self.refresh_pays, self.refresh_contacts, self.refresh_quotes][i]()
+        self._tab_stamps[i] = stamp
 
     def refresh_quotes(self):
         if not self.quotes:
