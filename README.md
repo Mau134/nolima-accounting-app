@@ -160,3 +160,13 @@ The repository `Mau134/nolima-accounting` must be public so customers' copies ca
   around `services.Books`, which the UI already talks to exclusively.
 - Payroll (PAYE, pension), fixed-asset register with automatic depreciation, and budgets are not yet
   included; depreciation is posted with a manual journal.
+
+## Source control (GitHub)
+
+The source lives in the **private** repository `Mau134/nolima-accounting-app`. Signed installers for
+customers are published to the **public** repository `Mau134/nolima-accounting` (see `UPDATE_REPO` in
+`nolima_acc/config.py`) by `release_update.bat`; the source is never published there.
+
+- First time on a PC: double-click `connect_github.bat` (needs Git for Windows).
+- After making changes: double-click `push_to_github.bat` and describe the change.
+- Never commit the signing key (`NolimaLicenseVault`, `*.pem`) - `.gitignore` already excludes it.
