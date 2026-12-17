@@ -26,12 +26,15 @@ printable documents with the company's **bank and mobile money details**, signed
 | Setting | Default | Effect |
 | --- | --- | --- |
 | VAT rate | 17.5% | Calculated on the subtotal (after discounts) and added on top |
-| Tourism levy | 1% | Calculated on the subtotal and added to every sale; posted to 2120 Tourism Levy Payable. Set 0 for businesses that do not charge it; can be switched off per invoice |
-| Withholding tax | typed in per invoice | Customer invoices only: the amount the customer deducts is entered by hand (on the invoice or later with Sales > Withholding tax). It reduces what the customer owes and is posted to 1160 Withholding Tax Receivable |
+| Tourism levy | 1% for hospitality, 0% for other industries | Calculated on the subtotal and added to every sale; posted to 2120 Tourism Levy Payable. Set 0 for businesses that do not charge it; can be switched off per invoice |
+| VAT on purchases | Off | Supplier bills and expenses carry no VAT: the full amount paid is the cost and no input VAT is claimed. Switch on (Claim VAT on purchases) only for businesses that claim input VAT from MRA |
+| Withholding tax | 3%, optional per invoice | Customer invoices only: tick "Deduct withholding tax" on the invoice (untick for exempt customers). It is calculated on the subtotal (after discounts, before VAT and levy), posted to 1160 Withholding Tax Receivable and reduces what the customer owes in the books. It is **not printed** on the invoice, which always shows the full amount. The default rate is in Settings > Company; WHT can also be added later with Sales > Withholding tax |
 
+| Editing documents | - | Invoices, supplier bills, quotations, receipts and payments can be reopened with **Edit** and saved again under the same number. The accounting entries and stock are re-posted and each change is recorded in the audit trail with a revision number. Void documents, invoiced quotations, reconciled payments and documents in a closed period cannot be edited |
 | Profit method | From expenses | Stock bought is an expense when bought (profit = income - expenses); quantities are still tracked. Alternative: cost of sales when sold |
 
-Prices are always entered before VAT and levy. Documents print up to three banks plus mobile money
+Prices are always entered before VAT and levy. Invoices, quotations, receipts, payment vouchers and statements are produced as PDF files
+(`nolima_acc/pdfdocs.py`, ReportLab): Download PDF saves them; Print opens the same PDF. Documents print up to three banks plus mobile money
 (Settings > Bank details). Invoices and quotations follow the lodge's own layout: logo, date / total / due-date
 boxes, line dates, one TAX line and a TAX SUMMARY (Ministry of Tourism and MRA). Numbering can continue from
 existing numbers (Settings > Company: blank prefix and "next number", e.g. 1878). Unused customers,
@@ -69,7 +72,7 @@ are added and nothing existing is changed.
    - It creates your signing key in `%USERPROFILE%\NolimaLicenseVault\` and writes the matching
      public key into `nolima_acc/license_pubkey.py`.
    - **Back up the vault folder** (flash disk + cloud). Lose it and you cannot renew existing customers.
-3. Build the installer: double-click `build\build_windows.bat` → `Output\NolimaAccounting-Setup-1.4.0.exe`
+3. Build the installer: double-click `build\build_windows.bat` → `Output\NolimaAccounting-Setup-1.4.6.exe`
    (or let GitHub build it; see **INSTALL.md**, which also covers installing at customers and moving to a new PC)
 
 Commit `license_pubkey.py` to GitHub; never commit the vault folder.
@@ -99,10 +102,12 @@ python license_generator/nolima_license_generator.py due
 
 | Package | MWK / month | Users | Modules |
 | --- | --- | --- | --- |
-| Business | 85,000 | 6 | + purchases, bank reconciliation, inventory, departments |
-| Enterprise | 150,000 | Unlimited | + multiple companies, audit trail viewer |
+| Business (starter) | 100,000 | 6 | + purchases, bank reconciliation, inventory, departments |
+| Enterprise | 180,000 | Unlimited | + multiple companies, audit trail viewer |
 
 Billing cycles: monthly; quarterly (5% off); annual (pay 10 months, get 12).
+
+One-time system price: **MWK 1,500,000** per customer (`SYSTEM_PRICE` in `plans.py`).
 
 ### What happens at expiry
 

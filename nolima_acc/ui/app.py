@@ -36,8 +36,16 @@ class App:
         self.root = root
         theme.apply(root)
         root.title(C.APP_NAME)
-        root.geometry("1360x820")
-        root.minsize(1100, 680)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{min(1360, sw - 40)}x{min(820, sh - 80)}+10+10")
+        root.minsize(min(800, sw - 40), min(560, sh - 80))
+        try:
+            root.state("zoomed")              # Windows: open maximised on any screen size
+        except tk.TclError:
+            try:
+                root.attributes("-zoomed", True)
+            except tk.TclError:
+                pass
         self.lic = licensing.LicenseManager(C.data_dir())
         self.books = None
         self.frame = None
@@ -260,6 +268,8 @@ class App:
         side = tk.Frame(root, bg=C.NAVY, width=240)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
+        self.side = side
+        self._compact = None
         head = tk.Frame(side, bg=C.NAVY)
         head.pack(fill="x", pady=(20, 24), padx=18)
         cv = tk.Canvas(head, bg=C.NAVY, highlightthickness=0, width=40, height=58)
@@ -269,7 +279,10 @@ class App:
         t.pack(side="left", padx=10)
         tk.Label(t, text="Nolima", bg=C.NAVY, fg="white", font=f(16, "bold")).pack(anchor="w")
         tk.Label(t, text="ACCOUNTING", bg=C.NAVY, fg="#6EE7B7", font=f(8, "bold")).pack(anchor="w")
-        tk.Label(side, text="MENU", bg=C.NAVY, fg="#5F7A96", font=f(8, "bold")).pack(anchor="w", padx=24, pady=(0, 6))
+        self._brand_text = t
+        self._head = head
+        self._menu_lbl = tk.Label(side, text="MENU", bg=C.NAVY, fg="#5F7A96", font=f(8, "bold"))
+        self._menu_lbl.pack(anchor="w", padx=24, pady=(0, 6))
         self.nav_btns = {}
         self._nav_pills = (art.photo(art.rounded(208, 48, 14, "#1E4470")),
                            art.photo(art.rounded(208, 48, 14, "#16365A")))
@@ -279,27 +292,34 @@ class App:
             c = tk.Canvas(side, width=240, height=52, bg=C.NAVY, highlightthickness=0, cursor="hand2")
             c.pack(fill="x")
             bgid = c.create_image(16, 2, image=self._nav_pills[0], anchor="nw", state="hidden")
-            c.create_image(28, 26, image=art.badge(name, 32) if not locked else
-                           art.badge(name, 32, ("#475569", "#334155")), anchor="w")
+            icon = c.create_image(28, 26, image=art.badge(name, 32) if not locked else
+                                  art.badge(name, 32, ("#475569", "#334155")), anchor="w")
             txt = c.create_text(72, 26, text=name, anchor="w", fill="#D5E1EC" if not locked else "#6F869E",
                                 font=f(11))
-            if locked:
-                c.create_text(212, 26, text="PRO", anchor="e", fill="#FBBF24", font=f(7, "bold"))
-            self.nav_btns[name] = {"canvas": c, "bg": bgid, "txt": txt, "locked": locked}
+            pro = c.create_text(212, 26, text="PRO", anchor="e", fill="#FBBF24", font=f(7, "bold")) if locked else None
+            self.nav_btns[name] = {"canvas": c, "bg": bgid, "txt": txt, "locked": locked, "icon": icon, "pro": pro}
             c.bind("<Button-1>", lambda e, n=name, l=locked: self.upgrade_msg() if l else self.show_page(n))
             c.bind("<Enter>", lambda e, n=name: self._nav_hover(n, True))
             c.bind("<Leave>", lambda e, n=name: self._nav_hover(n, False))
         u = self.books.user
         foot = tk.Frame(side, bg=C.NAVY)
         foot.pack(side="bottom", fill="x", padx=18, pady=16)
-        tk.Label(foot, text=u["full_name"] or u["username"], bg=C.NAVY, fg="white", font=f(10, "bold")).pack(anchor="w")
-        tk.Label(foot, text=u["role"], bg=C.NAVY, fg="#8CA3BA", font=f(9)).pack(anchor="w")
+        self._foot_name = tk.Label(foot, text=u["full_name"] or u["username"], bg=C.NAVY, fg="white", font=f(10, "bold"))
+        self._foot_name.pack(anchor="w")
+        self._foot_role = tk.Label(foot, text=u["role"], bg=C.NAVY, fg="#8CA3BA", font=f(9))
+        self._foot_role.pack(anchor="w")
         lo = tk.Label(foot, text="Sign out", bg=C.NAVY, fg="#9FD4BF", font=f(9, "underline"), cursor="hand2")
         lo.pack(anchor="w", pady=(6, 0))
         lo.bind("<Button-1>", lambda e: self.sign_out())
 
+        self._foot = foot
+        first_nav = next(iter(self.nav_btns.values()))["canvas"]
+        foot.pack_configure(before=first_nav)
         main = ttk.Frame(root)
         main.pack(side="left", fill="both", expand=True)
+        self._compact_pills = (art.photo(art.rounded(56, 48, 14, "#1E4470")), art.photo(art.rounded(56, 48, 14, "#16365A")))
+        self.root.bind("<Configure>", self._on_resize, add="+")
+        self.root.after(200, lambda: self._on_resize(None))
         self.banner = tk.Frame(main, bg=C.WARNING)
         self.banner_lbl = tk.Label(self.banner, text="", bg=C.WARNING, fg="white", font=f(10, "bold"), pady=7)
         self.banner_lbl.pack(side="left", padx=16)
@@ -317,12 +337,57 @@ class App:
             self.root.after(500, self.force_password_change)
         self.root.after(4000, self.start_update_checks)
 
+    def _on_resize(self, _e):
+        """Narrow windows (small screens or large Windows scaling): the menu shows icons only."""
+        if not getattr(self, "side", None) or not self.side.winfo_exists():
+            return
+        compact = self.root.winfo_width() < 1180
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.side.configure(width=76 if compact else 240)
+        if compact:
+            self._brand_text.pack_forget()
+            self._menu_lbl.pack_forget()
+            self._foot.pack_configure(padx=6)
+            self._head.pack_configure(padx=16)
+            self._foot_name.pack_forget()
+            self._foot_role.pack_forget()
+        else:
+            self._brand_text.pack(side="left", padx=10)
+            self._menu_lbl.pack(anchor="w", padx=24, pady=(0, 6), after=self._head)
+            self._foot.pack_configure(padx=18)
+            self._head.pack_configure(padx=18)
+            self._foot_name.pack(anchor="w", before=self._foot.winfo_children()[-1])
+            self._foot_role.pack(anchor="w", before=self._foot.winfo_children()[-1])
+        for name, b in self.nav_btns.items():
+            c = b["canvas"]
+            c.configure(width=76 if compact else 240)
+            c.itemconfigure(b["txt"], state="hidden" if compact else "normal")
+            if b["pro"]:
+                c.itemconfigure(b["pro"], state="hidden" if compact else "normal")
+            c.coords(b["icon"], 22 if compact else 28, 26)
+            c.coords(b["bg"], 10 if compact else 16, 2)
+        self._paint_nav()
+
+    def _paint_nav(self):
+        compact = bool(self._compact)
+        for n, b in self.nav_btns.items():
+            if b["locked"]:
+                continue
+            active = n == self.current
+            c = b["canvas"]
+            c.itemconfigure(b["bg"], image=(self._compact_pills if compact else self._nav_pills)[0],
+                            state="normal" if active else "hidden")
+            c.itemconfigure(b["txt"], fill="white" if active else "#D5E1EC", font=f(11, "bold") if active else f(11))
+
     def _nav_hover(self, name, on):
         b = self.nav_btns[name]
         if name == self.current or b["locked"]:
             return
         c = b["canvas"]
-        c.itemconfigure(b["bg"], image=self._nav_pills[1], state="normal" if on else "hidden")
+        c.itemconfigure(b["bg"], image=(self._compact_pills if self._compact else self._nav_pills)[1],
+                        state="normal" if on else "hidden")
 
     def update_banner(self):
         st = self.lic_status()
@@ -364,12 +429,8 @@ class App:
         for n, p in self.pages.items():
             p.pack_forget()
         self.pages[name].pack(fill="both", expand=True)
-        for n, b in self.nav_btns.items():
-            if b["locked"]:
-                continue
-            c, active = b["canvas"], n == name
-            c.itemconfigure(b["bg"], image=self._nav_pills[0], state="normal" if active else "hidden")
-            c.itemconfigure(b["txt"], fill="white" if active else "#D5E1EC", font=f(11, "bold") if active else f(11))
+        self.current = name
+        self._paint_nav()
         self.current = name
         try:
             self.pages[name].refresh()

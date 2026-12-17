@@ -32,6 +32,26 @@ def confirm(parent, msg, title="Please confirm"):
     return messagebox.askyesno(title, msg, parent=parent)
 
 
+def download_pdf(parent, books, kind, doc_id):
+    """Ask where to save, write the PDF, then offer to open it. kind: invoice | quote | receipt | payment."""
+    from tkinter import filedialog
+    from .. import pdfdocs, printing
+    name, write = printing.document_info(books, kind, doc_id)
+    path = filedialog.asksaveasfilename(parent=parent, title="Save as PDF", defaultextension=".pdf",
+                                        initialdir=str(pdfdocs.downloads_dir()), initialfile=name,
+                                        filetypes=[("PDF document", "*.pdf")])
+    if not path:
+        return None
+    try:
+        out = write(path)
+    except PermissionError:
+        error(parent, "The file could not be saved. If it is open in a PDF viewer, close it and try again.")
+        return None
+    if confirm(parent, f"Saved:\n{out}\n\nOpen it now?", "PDF saved"):
+        printing.open_file(out)
+    return out
+
+
 def valid_date(text):
     try:
         date.fromisoformat(text.strip())
@@ -45,6 +65,97 @@ def num(text, default=0.0):
         return float(str(text).replace(",", "").strip() or default)
     except ValueError:
         raise ValueError(f"'{text}' is not a valid number.")
+
+
+class WrapFrame(tk.Frame):
+    """A row of buttons/controls that wraps onto more lines when the window is too narrow.
+    Children are created and packed as usual (side='left' or side='right'); the frame takes them over
+    and lays them out itself, so nothing is ever pushed off the edge of the screen."""
+
+    def __init__(self, parent, bg=None, align="left", gap=6, padx=0, pady=0, **kw):
+        bg = bg or C.BG
+        super().__init__(parent, bg=bg, **kw)
+        self._items = []
+        self.align, self.gap = align, gap
+        self._padx = padx if isinstance(padx, tuple) else (padx, padx)
+        self._pady = pady if isinstance(pady, tuple) else (pady, pady)
+        self._job = None
+        self._last = None
+        self.bind("<Configure>", lambda e: self._schedule())
+        self.after_idle(self._schedule)
+
+    def _collect(self):
+        for c in self.winfo_children():
+            if c.winfo_manager() == "pack":
+                info = c.pack_info()
+                if str(info.get("in")) != str(self):
+                    continue
+                c.pack_forget()
+                self._items.append((c, info.get("side", "left")))
+        self._items = [(c, sd) for c, sd in self._items if c.winfo_exists()]
+
+    def _schedule(self):
+        if self._job:
+            return
+        self._job = self.after_idle(self._reflow)
+
+    def _reflow(self):
+        self._job = None
+        if not self.winfo_exists():
+            return
+        self._collect()
+        width = self.winfo_width()
+        if width <= 1:
+            width = max(1, self.master.winfo_width())
+        avail = width - self._padx[0] - self._padx[1]
+        lefts = [c for c, sd in self._items if sd != "right"]
+        rights = [c for c, sd in reversed(self._items) if sd == "right"]
+        order = lefts + rights
+        sizes = [(c.winfo_reqwidth(), c.winfo_reqheight()) for c in order]
+        total = sum(w for w, _ in sizes) + self.gap * max(0, len(order) - 1)
+        rows, row, used = [], [], 0
+        for c, (w, h) in zip(order, sizes):
+            if row and used + self.gap + w > avail:
+                rows.append(row)
+                row, used = [], 0
+            row.append((c, w, h))
+            used += (self.gap if used else 0) + w
+        if row:
+            rows.append(row)
+        y = self._pady[0]
+        one_line = total <= avail
+        for r in rows:
+            rh = max(h for _, _, h in r)
+            if one_line and lefts and rights:           # lefts on the left, rights on the right
+                x = self._padx[0]
+                for c, w, h in r:
+                    if c in rights:
+                        break
+                    c.place(x=x, y=y + (rh - h) // 2)
+                    x += w + self.gap
+                x = width - self._padx[1]
+                for c, w, h in reversed(r):
+                    if c not in rights:
+                        break
+                    x -= w
+                    c.place(x=x, y=y + (rh - h) // 2)
+                    x -= self.gap
+            else:
+                line_w = sum(w for _, w, _ in r) + self.gap * (len(r) - 1)
+                x = self._padx[0] if (self.align == "left" or not one_line and self.align != "right") else \
+                    max(self._padx[0], width - self._padx[1] - line_w)
+                if self.align == "right" and one_line and not lefts:
+                    x = max(self._padx[0], width - self._padx[1] - line_w)
+                for c, w, h in r:
+                    c.place(x=x, y=y + (rh - h) // 2)
+                    x += w + self.gap
+            y += rh + 4
+        height = max(1, y - 4 + self._pady[1]) if rows else 1
+        if self._last != height:
+            self._last = height
+            self.configure(height=height)
+        # a line wider than the frame's current width asks for enough width to show one control
+        self.configure(width=max(sizes, default=(1, 1))[0] + self._padx[0] + self._padx[1] if sizes else 1)
 
 
 class Card(ttk.Frame):
@@ -71,7 +182,7 @@ class ColorTabs(ttk.Frame):
         from . import art
         self.art = art
         self.colours = colours or art.TAB_COLOURS
-        self.bar = tk.Frame(self, bg=C.BG)
+        self.bar = WrapFrame(self, bg=C.BG, gap=8)
         self.bar.pack(fill="x", pady=(0, 14))
         self.tabs = []
         self.index = None
@@ -81,7 +192,7 @@ class ColorTabs(ttk.Frame):
         col = self.colours[i % len(self.colours)]
         lbl = tk.Label(self.bar, bd=0, bg=C.BG, cursor="hand2", compound="center", font=f(10, "bold"),
                        highlightthickness=0)
-        lbl.pack(side="left", padx=(0, 8))
+        lbl.pack(side="left")
         lbl.bind("<Button-1>", lambda e, k=i: self.select(k))
         lbl.bind("<Enter>", lambda e, k=i: self._paint(k, hover=True))
         lbl.bind("<Leave>", lambda e, k=i: self._paint(k))
@@ -136,9 +247,11 @@ class Table(ttk.Frame):
             self.tree.heading(key, text=head, command=lambda k=key: self._sort(k))
             self.tree.column(key, width=width, anchor=anchor, stretch=anchor == "w")
         vs = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vs.set)
+        hs = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
         vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
         self.tree.tag_configure("odd", background="#F7FAFC")
@@ -192,20 +305,54 @@ class Dialog(tk.Toplevel):
         self.transient(parent.winfo_toplevel())
         self.resizable(True, True)
         self.result = None
-        self.body = ttk.Frame(self, style="Card.TFrame", padding=20)
-        self.body.pack(fill="both", expand=True)
-        self.buttons = ttk.Frame(self, style="Card.TFrame", padding=(20, 0, 20, 16))
-        self.buttons.pack(fill="x")
+        # buttons first (bottom) so they stay visible; the body scrolls when the screen is too small
+        self.buttons = WrapFrame(self, bg=C.CARD, align="right", padx=20, pady=(0, 16))
+        self.buttons.pack(side="bottom", fill="x")
+        self._canvas = tk.Canvas(self, bg=C.CARD, highlightthickness=0, bd=0)
+        self._vs = ttk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
+        self._hs = ttk.Scrollbar(self, orient="horizontal", command=self._canvas.xview)
+        self._canvas.configure(yscrollcommand=self._vs.set, xscrollcommand=self._hs.set)
+        self._canvas.pack(side="top", fill="both", expand=True)
+        self.body = ttk.Frame(self._canvas, style="Card.TFrame", padding=20)
+        self._win = self._canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.body.bind("<Configure>", lambda e: self._sync())
+        self._canvas.bind("<Configure>", lambda e: self._sync())
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Button-4>", lambda e: self._canvas.yview_scroll(-3, "units"))
+        self.bind("<Button-5>", lambda e: self._canvas.yview_scroll(3, "units"))
         self.bind("<Escape>", lambda e: self.destroy())
         self._width = width
+
+    def _wheel(self, e):
+        if self._vs.winfo_ismapped() and not isinstance(e.widget, (ttk.Treeview, tk.Text, tk.Listbox)):
+            self._canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+    def _sync(self):
+        """Stretch the body to the window, and show scroll bars only when the body does not fit."""
+        cw, ch = self._canvas.winfo_width(), self._canvas.winfo_height()
+        rw, rh = self.body.winfo_reqwidth(), self.body.winfo_reqheight()
+        self._canvas.itemconfigure(self._win, width=max(cw, rw), height=max(ch, rh))
+        self._canvas.configure(scrollregion=(0, 0, max(cw, rw), max(ch, rh)))
+        need_v, need_h = rh > ch + 1, rw > cw + 1
+        if need_v and not self._vs.winfo_ismapped():
+            self._vs.place(relx=1.0, rely=0, relheight=1.0, anchor="ne", in_=self._canvas)
+        elif not need_v and self._vs.winfo_ismapped():
+            self._vs.place_forget()
+        if need_h and not self._hs.winfo_ismapped():
+            self._hs.place(relx=0, rely=1.0, relwidth=1.0, anchor="sw", in_=self._canvas)
+        elif not need_h and self._hs.winfo_ismapped():
+            self._hs.place_forget()
 
     def show(self):
         self.update_idletasks()
         p = self.master.winfo_toplevel()
-        w = max(self.winfo_reqwidth(), self._width or 0)
-        h = self.winfo_reqheight()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = max(self.body.winfo_reqwidth(), self._width or 0, self.buttons.winfo_reqwidth())
+        h = self.body.winfo_reqheight() + self.buttons.winfo_reqheight()
+        w, h = min(w, sw - 40), min(h, sh - 90)   # never larger than the screen
         x = p.winfo_rootx() + max(0, (p.winfo_width() - w) // 2)
         y = p.winfo_rooty() + max(0, (p.winfo_height() - h) // 3)
+        x, y = max(0, min(x, sw - w - 10)), max(0, min(y, sh - h - 60))
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.deiconify()
         self.grab_set()
@@ -313,6 +460,10 @@ class LinesEditor(ttk.Frame):
         self.lines = []
         vat = books.vat_rate
         self.vat_opts = [f"{vat:g}%", "0%"]
+        # purchases carry no VAT unless the company claims input VAT
+        self.no_vat = mode in ("bill", "expense") and not books.claims_input_vat
+        if self.no_vat:
+            self.vat_opts = ["0%"]
         items = books.items()
         if mode == "sale":
             accts = books.accounts(types=["income"])
@@ -333,7 +484,8 @@ class LinesEditor(ttk.Frame):
         self.show_depts = books.has_module("departments") and bool(books.departments())
         self.dept_opts = [(None, "")] + [(d["id"], d["name"]) for d in books.departments()]
 
-        row = ttk.Frame(self, style="Card.TFrame")
+        self.vat_cb = None
+        row = WrapFrame(self, bg=C.CARD, gap=4)
         row.pack(fill="x", pady=(0, 6))
         self.v = {k: tk.StringVar() for k in ("item", "desc", "acct", "qty", "price", "vat", "dept", "dr", "cr",
                                               "disc", "ldate")}
@@ -341,8 +493,11 @@ class LinesEditor(ttk.Frame):
 
         def add(label, widget, width=None):
             nonlocal col
-            ttk.Label(row, text=label, style="CardMuted.TLabel").grid(row=0, column=col, sticky="w", padx=2)
-            widget.grid(row=1, column=col, sticky="ew", padx=2)
+            sub = ttk.Frame(row, style="Card.TFrame")
+            ttk.Label(sub, text=label, style="CardMuted.TLabel").pack(anchor="w")
+            widget.pack(in_=sub, anchor="w", fill="x")
+            widget.lift(sub)
+            sub.pack(side="left")
             col += 1
 
         if self.item_opts:
@@ -359,17 +514,24 @@ class LinesEditor(ttk.Frame):
             add("Debit", ttk.Entry(row, textvariable=self.v["dr"], width=12))
             add("Credit", ttk.Entry(row, textvariable=self.v["cr"], width=12))
         elif mode == "expense":
-            add("Amount (incl. VAT)", ttk.Entry(row, textvariable=self.v["price"], width=14))
-            add("VAT", ttk.Combobox(row, textvariable=self.v["vat"], values=self.vat_opts, width=7, state="readonly"))
+            add("Amount paid" if self.no_vat else "Amount (incl. VAT)",
+                ttk.Entry(row, textvariable=self.v["price"], width=14))
+            if not self.no_vat:
+                add("VAT", ttk.Combobox(row, textvariable=self.v["vat"], values=self.vat_opts, width=7,
+                                        state="readonly"))
         else:
             add("Qty", ttk.Entry(row, textvariable=self.v["qty"], width=6))
             add("Unit price", ttk.Entry(row, textvariable=self.v["price"], width=9))
             add("Disc %", ttk.Entry(row, textvariable=self.v["disc"], width=5))
-            add("VAT", ttk.Combobox(row, textvariable=self.v["vat"], values=self.vat_opts, width=7, state="readonly"))
+            if not self.no_vat:
+                self.vat_cb = ttk.Combobox(row, textvariable=self.v["vat"], values=self.vat_opts, width=7,
+                                           state="readonly")
+                add("VAT", self.vat_cb)
         if self.show_depts:
             add("Department", ttk.Combobox(row, textvariable=self.v["dept"], values=[o[1] for o in self.dept_opts],
                                            state="readonly", width=11))
-        ttk.Button(row, text="Add line", style="Primary.TButton", command=self.add_line).grid(row=1, column=col, padx=4)
+        addb = ttk.Button(row, text="Add line", style="Primary.TButton", command=self.add_line)
+        add(" ", addb)
         self.v["qty"].set("1")
         self.v["vat"].set(self.vat_opts[0])
 
@@ -377,13 +539,15 @@ class LinesEditor(ttk.Frame):
             cols = [("acct", "Account", 240, "w"), ("desc", "Description", 200, "w"), ("dr", "Debit", 110, "e"),
                     ("cr", "Credit", 110, "e")]
         elif mode == "expense":
-            cols = [("acct", "Account", 240, "w"), ("desc", "Description", 200, "w"), ("amt", "Amount", 110, "e"),
-                    ("vat", "VAT", 60, "center")]
+            cols = [("acct", "Account", 240, "w"), ("desc", "Description", 200, "w"), ("amt", "Amount", 110, "e")] + \
+                   ([] if self.no_vat else [("vat", "VAT", 60, "center")])
         else:
             cols = ([("ldate", "Date", 90, "w")] if mode == "sale" else []) + \
                    [("desc", "Description", 220, "w"), ("acct", "Account", 200, "w"), ("qty", "Qty", 60, "e"),
                     ("price", "Unit price", 100, "e"), ("disc", "Disc", 60, "e"), ("vat", "VAT", 60, "center"),
                     ("amt", "Amount", 110, "e")]
+            if self.no_vat:
+                cols = [c for c in cols if c[0] != "vat"]
         if self.show_depts:
             cols.append(("dept", "Department", 110, "w"))
         self.table = Table(self, cols, height=5)
@@ -391,6 +555,8 @@ class LinesEditor(ttk.Frame):
         bar = ttk.Frame(self, style="Card.TFrame")
         bar.pack(fill="x", pady=(6, 0))
         ttk.Button(bar, text="Remove selected line", command=self.remove_line).pack(side="left")
+        ttk.Button(bar, text="Edit selected line", command=self.edit_line).pack(side="left", padx=6)
+        self.table.tree.bind("<Double-1>", lambda e: self.edit_line())
         self.total_lbl = ttk.Label(bar, text="", style="Card.TLabel", font=f(11, "bold"))
         self.total_lbl.pack(side="right")
         self.on_change = None
@@ -451,6 +617,40 @@ class LinesEditor(ttk.Frame):
         self.v["qty"].set("1")
         self.refresh()
 
+    def edit_line(self):
+        """Move the selected line back into the entry row to change it; 'Add line' puts it back."""
+        sel = self.table.selected()
+        if sel is None:
+            error(self, "Select a line first.")
+            return
+        l = self.lines.pop(int(sel))
+        for k in self.v:
+            self.v[k].set("")
+        if self.item_opts:
+            self.v["item"].set(self._label(self.item_opts, l.get("item_id")))
+        self.v["acct"].set(self._label(self.acct_opts, l.get("account_id")))
+        if self.show_depts:
+            self.v["dept"].set(self._label(self.dept_opts, l.get("department_id")))
+        self.v["desc"].set(l.get("description") or "")
+        rate = f"{float(l.get('vat_rate') or 0):g}%"
+        if rate not in self.vat_opts and not self.no_vat:
+            # keep the line's own VAT rate (e.g. an older document from before a VAT change)
+            self.vat_opts.append(rate)
+            if self.vat_cb is not None:
+                self.vat_cb.configure(values=self.vat_opts)
+        self.v["vat"].set(rate if rate in self.vat_opts else self.vat_opts[0])
+        if self.mode == "journal":
+            self.v["dr"].set(f"{l['debit']:g}" if l.get("debit") else "")
+            self.v["cr"].set(f"{l['credit']:g}" if l.get("credit") else "")
+        elif self.mode == "expense":
+            self.v["price"].set(f"{l['amount']:g}")
+        else:
+            self.v["qty"].set(f"{l['qty']:g}")
+            self.v["price"].set(f"{l['unit_price']:g}")
+            self.v["disc"].set(f"{l['discount_pct']:g}" if l.get("discount_pct") else "")
+            self.v["ldate"].set(l.get("line_date") or "")
+        self.refresh()
+
     def remove_line(self):
         sel = self.table.selected()
         if sel is not None:
@@ -465,12 +665,14 @@ class LinesEditor(ttk.Frame):
             if self.mode == "journal":
                 r = [acct, l["description"], money(l["debit"], True), money(l["credit"], True)]
             elif self.mode == "expense":
-                r = [acct, l["description"], money(l["amount"]), f"{l['vat_rate']:g}%"]
+                r = [acct, l["description"], money(l["amount"])] + ([] if self.no_vat else [f"{l['vat_rate']:g}%"])
             else:
                 d = l.get("discount_pct") or 0
                 r = ([l.get("line_date", "")] if self.mode == "sale" else []) + \
                     [l["description"], acct, f"{l['qty']:g}", money(l["unit_price"]), f"{d:g}%" if d else "",
                      f"{l['vat_rate']:g}%", money(l["qty"] * l["unit_price"] * (1 - d / 100))]
+                if self.no_vat:
+                    r.pop(-2)
             if self.show_depts:
                 r.append(dept)
             rows.append(r)

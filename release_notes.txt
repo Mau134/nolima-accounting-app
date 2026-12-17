@@ -1,12 +1,10 @@
-Nolima Accounting 1.4.0
+Nolima Accounting 1.4.6
 
-- Delete: invoices, supplier bills, quotations (including ones already invoiced), receipts, payments,
-  expenses, money received, transfers, journals, accounts, departments and users. Deleting an invoice also
-  removes its accounting entries and puts the stock back. Invoices with payments: delete the payment first.
-  Only Administrators and Accountants can delete; every deletion is recorded in the audit trail.
-- VAT summary now prints as a Tax Liability Report: tax agency, tax jurisdiction, rate, net amount and tax
-  (Ministry of Tourism levy, MRA VAT on sales and purchases, no-tax purchases) plus the VAT payable to MRA.
-- Tourism levy summary now prints as the Ministry of Tourism - Tax Summary Report (lines 9, 10, 1, 11, 17,
-  19, 20, 21, 18, 22).
-- New report: Sales by Product/Service Summary. Sales by Customer Summary in the same style.
-- All reports print with the company name, report title, period (e.g. "August 2026") and Accrual Basis date.
+- Edit documents after they have been sent: select an invoice, receipt or quotation (or a supplier bill
+  or payment) and click "Edit". Fix what you need and save; it keeps the same number, so you can send it
+  out again. The books, stock and any receipts already applied are updated automatically, and every
+  change is kept in the audit trail. "Edit selected line" (or double-click a line) changes a single line.
+- Withholding tax is now optional on each invoice: tick "Deduct withholding tax" (default 3% of the
+  subtotal; change the default in Settings > Company). Leave it unticked for exempt customers.
+- Withholding tax is no longer printed on invoices. It is posted to the Withholding Tax Receivable
+  account only, and the invoice shows the full amount.

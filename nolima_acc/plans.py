@@ -17,16 +17,19 @@ MODULES = {
 PLANS = {
     # code 1 (the former Starter package) is retired; never reuse it
     "business": {
-        "code": 2, "name": "Business", "monthly": 85_000, "users": 6,
+        "code": 2, "name": "Business", "monthly": 100_000, "users": 6,
         "modules": ["core", "purchases", "bank_rec", "inventory", "departments"],
         "support": "Phone and WhatsApp support, business hours",
     },
     "enterprise": {
-        "code": 3, "name": "Enterprise", "monthly": 150_000, "users": 0,  # 0 = unlimited
+        "code": 3, "name": "Enterprise", "monthly": 180_000, "users": 0,  # 0 = unlimited
         "modules": list(MODULES.keys()),
         "support": "Same-day priority support",
     },
 }
+
+# One-time price of the system (installation and company set-up), charged once per customer
+SYSTEM_PRICE = 1_500_000
 
 # Billing cycles: months covered and how many months are charged
 CYCLES = {

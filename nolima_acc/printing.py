@@ -172,8 +172,9 @@ def _document(books, kind, doc, lines, extra_totals="", after="", accept=False):
     third_label, third = ("EXPIRATION<br>DATE", doc["valid_until"]) if kind == "quote" else \
         ("DUE<br>DATE", doc["due_date"])
     big_label, big = ("TOTAL", doc["total"])
-    if kind != "quote" and (doc["amount_paid"] or 0) > 0.004 and doc["status"] != "void":
-        big_label, big = ("BALANCE DUE", doc["total"] - doc["amount_paid"])
+    cash_paid = 0 if kind == "quote" else (doc["amount_paid"] or 0) - (doc["wht"] or 0)
+    if kind != "quote" and cash_paid > 0.004 and doc["status"] != "void":
+        big_label, big = ("BALANCE DUE", doc["total"] - cash_paid)
     addr = "<br>".join(_e(x) for x in [doc["contact"]] + (doc["address"] or "").splitlines() if x)
     has_disc = any((l["discount_pct"] or 0) for l in lines)
     has_date = any((l["line_date"] or "") for l in lines)
@@ -234,17 +235,14 @@ def _document(books, kind, doc, lines, extra_totals="", after="", accept=False):
     return path
 
 
-def print_invoice(books, inv_id):
+def _html_print_invoice(books, inv_id):
     inv, lines = books.invoice(inv_id), books.invoice_lines(inv_id)
     extra = ""
-    wht = inv["wht"] or 0
-    paid = (inv["amount_paid"] or 0) - wht
-    if inv["status"] != "void" and (wht or paid > 0.004):
+    # withholding tax is kept in the books only; it is never printed on the invoice
+    paid = (inv["amount_paid"] or 0) - (inv["wht"] or 0)
+    if inv["status"] != "void" and paid > 0.004:
         extra += f"<tr><td>TOTAL</td><td class='r'>{_m(inv['total'])}</td></tr>"
-        if wht:
-            extra += f"<tr><td>LESS WITHHOLDING TAX</td><td class='r'>({_m(wht)})</td></tr>"
-        if paid > 0.004:
-            extra += f"<tr><td>PAID</td><td class='r'>({_m(paid)})</td></tr>"
+        extra += f"<tr><td>PAID</td><td class='r'>({_m(paid)})</td></tr>"
     after = ""
     if inv["status"] == "void":
         after = "<div class='note'><b>VOID</b> - this invoice has been cancelled.</div>"
@@ -253,12 +251,12 @@ def print_invoice(books, inv_id):
     return _document(books, inv["kind"], inv, lines, extra, after)
 
 
-def print_quote(books, qid):
+def _html_print_quote(books, qid):
     q, lines = books.quote(qid), books.quote_lines(qid)
     return _document(books, "quote", q, lines, accept=True)
 
 
-def print_payment(books, payment_id):
+def _html_print_payment(books, payment_id):
     p = books.one("SELECT p.*, c.name AS contact, a.name AS account FROM payments p JOIN contacts c ON "
                   "c.id=p.contact_id JOIN accounts a ON a.id=p.account_id WHERE p.id=?", (payment_id,))
     allocs = books.q("SELECT i.number, i.total, i.amount_paid, a.amount FROM allocations a JOIN invoices i "
@@ -286,7 +284,7 @@ def print_payment(books, payment_id):
     return _open(f"{title} {p['number']}", body)
 
 
-def print_statement(books, contact_id, start, end):
+def _html_print_statement(books, contact_id, start, end):
     st, co = books.customer_statement(contact_id, start, end), books.company()
     c = st["contact"]
     rows = "".join(f"<tr><td>{r['date']}</td><td>{_e(r['ref'])}</td><td>{r['type']}</td>"
@@ -353,3 +351,74 @@ def print_report(books, title, subtitle, headers, rows, money_cols=()):
     path.write_text(doc, encoding="utf-8")
     webbrowser.open(path.as_uri())
     return path
+
+
+# ------------------------------------------------------------------ PDF documents (print and download)
+def open_file(path):
+    """Open a file with the computer's default program (PDF viewer on Windows)."""
+    import os
+    import subprocess
+    import sys
+    path = str(path)
+    try:
+        if os.name == "nt":
+            os.startfile(path)  # noqa: S606 - opens in the PDF viewer, where it can be printed
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            webbrowser.open(Path(path).as_uri())
+    except OSError:
+        webbrowser.open(Path(path).as_uri())
+
+
+def document_info(books, kind, doc_id):
+    """(default file name, function that writes the PDF) for an invoice/bill, quote or payment."""
+    from . import pdfdocs
+    if kind in ("sale", "bill", "invoice"):
+        d = books.invoice(doc_id)
+        return pdfdocs.default_filename(d["kind"], d["number"], d["contact"]), \
+            (lambda path: pdfdocs.invoice_pdf(books, doc_id, path))
+    if kind == "quote":
+        d = books.quote(doc_id)
+        return pdfdocs.default_filename("quote", d["number"], d["contact"]), \
+            (lambda path: pdfdocs.quote_pdf(books, doc_id, path))
+    if kind in ("receipt", "payment"):
+        d = books.one("SELECT p.*, c.name AS contact FROM payments p JOIN contacts c ON c.id=p.contact_id "
+                      "WHERE p.id=?", (doc_id,))
+        return pdfdocs.default_filename(d["kind"], d["number"], d["contact"]), \
+            (lambda path: pdfdocs.payment_pdf(books, doc_id, path))
+    raise ValueError(kind)
+
+
+def save_pdf(books, kind, doc_id, path):
+    _, write = document_info(books, kind, doc_id)
+    return write(path)
+
+
+def _temp_and_open(books, kind, doc_id):
+    name, write = document_info(books, kind, doc_id)
+    out = Path(tempfile.gettempdir()) / "NolimaAccounting" / name
+    write(out)
+    open_file(out)
+    return out
+
+
+def print_invoice(books, inv_id):
+    return _temp_and_open(books, "invoice", inv_id)
+
+
+def print_quote(books, qid):
+    return _temp_and_open(books, "quote", qid)
+
+
+def print_payment(books, payment_id):
+    return _temp_and_open(books, "payment", payment_id)
+
+
+def print_statement(books, contact_id, start, end):
+    from . import pdfdocs
+    c = books.one("SELECT name FROM contacts WHERE id=?", (contact_id,))
+    out = Path(tempfile.gettempdir()) / "NolimaAccounting" / pdfdocs.default_filename("statement", end, c["name"])
+    pdfdocs.statement_pdf(books, contact_id, start, end, out)
+    open_file(out)
+    return out

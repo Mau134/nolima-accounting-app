@@ -63,6 +63,7 @@ class Books:
                     ("2130", "Withholding Tax Payable (annual)", "liability", "wht_payable")]
     BANK_FIELDS = ["name", "branch", "account_name", "account_no"]
     DEFAULT_SETTINGS = {"tourism_levy_rate": "1", "quote_prefix": "QUO-", "profit_method": "expense",
+                        "claim_input_vat": "0", "wht_rate": "3",
                         "inv_start": "1", "quote_start": "1", "logo_png": "", "bank_name": "", "bank_branch": "",
                         "bank_account_name": "", "bank_account_no": "", "mobile_money": "",
                         **{f"bank{n}_{f}": "" for n in (2, 3) for f in ["name", "branch", "account_name",
@@ -82,6 +83,8 @@ class Books:
             changed = True
         for k, v in self.DEFAULT_SETTINGS.items():
             if self.setting(k) is None:
+                if k == "tourism_levy_rate":
+                    v = "1" if (self.setting("industry", "") or "").startswith("Hospitality") else "0"
                 self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?)", (k, v))
                 changed = True
         for it in self.q("SELECT id, kind FROM items WHERE code IS NULL OR TRIM(code)='' ORDER BY id"):
@@ -159,6 +162,8 @@ class Books:
             self.set_setting(k, v)
         for k, v in self.DEFAULT_SETTINGS.items():
             self.set_setting(k, v)
+        # the tourism levy applies to tourism businesses only; everyone else starts at 0%
+        self.set_setting("tourism_levy_rate", "1" if industry.startswith("Hospitality") else "0")
         for code, nm, t, st in coa_templates.template(industry):
             self.conn.execute("INSERT INTO accounts(code,name,type,subtype,system) VALUES(?,?,?,?,?)",
                               (code, nm, t, st, 1 if st not in ("other", "fixed_asset") else 0))
@@ -193,6 +198,12 @@ class Books:
         self.set_setting("mobile_money", mobile_money.strip())
         self.audit("update", "company", None, "bank details")
         self.conn.commit()
+
+    @property
+    def claims_input_vat(self) -> bool:
+        """Off by default: purchases carry no VAT; the full amount paid is the cost and nothing is
+        claimed back from MRA. Switch on (Settings > Company) for businesses that claim input VAT."""
+        return (self.setting("claim_input_vat", "0") or "0") == "1"
 
     @property
     def expense_on_purchase(self) -> bool:
@@ -231,6 +242,14 @@ class Books:
     def levy_rate(self) -> float:
         try:
             return float(self.setting("tourism_levy_rate", 1) or 0)
+        except ValueError:
+            return 0.0
+
+    @property
+    def wht_rate(self) -> float:
+        """Default withholding tax rate (%) offered on customer invoices."""
+        try:
+            return float(self.setting("wht_rate", 3) or 0)
         except ValueError:
             return 0.0
 
@@ -887,32 +906,24 @@ class Books:
         levy = r2(sum(l["levy"] for l in lines))
         return {"subtotal": sub, "discount": disc, "vat": vat, "levy": levy, "total": r2(sub + vat + levy)}
 
-    def create_invoice(self, kind, contact_id, d, lines, due_date=None, memo="", reference="",
-                       prices_inc_vat=False, number=None, apply_levy=True, paid_now=None, wht=0.0):
-        """kind 'sale' (customer invoice) or 'bill' (supplier bill).
-        lines: {item_id?, account_id?, description, qty, unit_price, vat_rate, department_id?}"""
-        self.guard_write("post")
+    def _prepare_invoice(self, kind, contact_id, d, lines, prices_inc_vat=False, apply_levy=True):
+        """Validate and price an invoice or bill. Returns (priced lines, totals)."""
         if kind == "bill":
             self.need_module("purchases")
         if not contact_id:
             raise AccError("Choose a customer." if kind == "sale" else "Choose a supplier.")
         self.check_period(d)
         levy_rate = self.levy_rate if (kind == "sale" and apply_levy) else 0.0
+        if kind == "bill" and not self.claims_input_vat:
+            lines = [dict(l, vat_rate=0) for l in lines]   # no VAT on purchases
         lines = self._calc_lines(lines, prices_inc_vat, levy_rate)
         if any(l.get("department_id") for l in lines):
             self.need_module("departments")
-        number = number or self.next_number(kind)
-        t = self.totals(lines)
-        subtotal, vat, levy, total = t["subtotal"], t["vat"], t["levy"], t["total"]
-        due_date = due_date or (date.fromisoformat(d) + timedelta(days=30)).isoformat()
-        try:
-            inv_id = self.conn.execute(
-                "INSERT INTO invoices(kind,number,contact_id,date,due_date,subtotal,vat,total,memo,reference,created_by,"
-                "discount,levy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (kind, number, contact_id, d, due_date, subtotal, vat, total, memo, reference, self.username,
-                 t["discount"], levy)).lastrowid
-        except sqlite3.IntegrityError:
-            raise AccError(f"Number {number} is already used.")
+        return lines, self.totals(lines)
+
+    def _post_invoice(self, inv_id, kind, number, contact_id, d, lines, t):
+        """Write the lines, stock movements and accounting entry of an invoice or bill (no commit)."""
+        vat, levy, total = t["vat"], t["levy"], t["total"]
         cname = self.val("SELECT name FROM contacts WHERE id=?", (contact_id,))
         je = []
         if kind == "sale":
@@ -982,18 +993,127 @@ class Books:
         eid = self.post_entry(d, f"{'Invoice' if kind == 'sale' else 'Bill'} {number} - {cname}", je,
                               "invoice" if kind == "sale" else "bill", inv_id, ref=number, commit=False)
         self.conn.execute("UPDATE invoices SET entry_id=? WHERE id=?", (eid, inv_id))
+        return eid
+
+    def wht_amount(self, subtotal, rate):
+        """Withholding tax at rate% of the invoice subtotal (after discounts, before VAT and levy)."""
+        return r2(r2(subtotal) * float(rate or 0) / 100)
+
+    def _wht_for(self, kind, subtotal, wht, wht_rate):
+        rate = float(wht_rate or 0)
+        if rate < 0 or rate >= 100:
+            raise AccError("The withholding tax rate must be between 0% and 100%.")
+        amount = self.wht_amount(subtotal, rate) if rate else r2(wht)
+        if amount < 0:
+            raise AccError("Withholding tax cannot be negative.")
+        if amount and kind != "sale":
+            raise AccError("Withholding tax is entered on customer invoices only.")
+        return amount, rate
+
+    def create_invoice(self, kind, contact_id, d, lines, due_date=None, memo="", reference="",
+                       prices_inc_vat=False, number=None, apply_levy=True, paid_now=None, wht=0.0, wht_rate=0.0):
+        """kind 'sale' (customer invoice) or 'bill' (supplier bill).
+        lines: {item_id?, account_id?, description, qty, unit_price, vat_rate, department_id?}
+        wht_rate: withholding tax % of the subtotal (optional, customer invoices only). It is posted to
+        Withholding Tax Receivable and is NOT printed on the invoice. wht: a fixed amount instead of a rate."""
+        self.guard_write("post")
+        lines, t = self._prepare_invoice(kind, contact_id, d, lines, prices_inc_vat, apply_levy)
+        wht, wht_rate = self._wht_for(kind, t["subtotal"], wht, wht_rate)
+        number = number or self.next_number(kind)
+        subtotal, vat, levy, total = t["subtotal"], t["vat"], t["levy"], t["total"]
+        due_date = due_date or (date.fromisoformat(d) + timedelta(days=30)).isoformat()
+        try:
+            inv_id = self.conn.execute(
+                "INSERT INTO invoices(kind,number,contact_id,date,due_date,subtotal,vat,total,memo,reference,created_by,"
+                "discount,levy,wht_rate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (kind, number, contact_id, d, due_date, subtotal, vat, total, memo, reference, self.username,
+                 t["discount"], levy, wht_rate)).lastrowid
+        except sqlite3.IntegrityError:
+            raise AccError(f"Number {number} is already used.")
+        try:
+            self._post_invoice(inv_id, kind, number, contact_id, d, lines, t)
+            if wht:
+                self._post_wht(inv_id, wht, d)
+        except Exception:
+            self.conn.rollback()
+            raise
         self.audit("create", "invoice" if kind == "sale" else "bill", inv_id, f"{number} {total:,.2f}")
         self.conn.commit()
-        if r2(wht) > 0:
-            if kind != "sale":
-                raise AccError("Withholding tax is entered on customer invoices only.")
-            self.add_invoice_wht(inv_id, wht, d)
         if paid_now and r2(paid_now.get("amount")) > 0:
-            amt = min(r2(paid_now["amount"]), r2(total - r2(wht)))
+            amt = min(r2(paid_now["amount"]), r2(total - wht))
             self.record_payment("receipt" if kind == "sale" else "payment", contact_id, d, paid_now["account_id"],
                                 amt, {inv_id: amt}, paid_now.get("method", ""), paid_now.get("reference", ""),
                                 "Part payment" if amt < total else "")
         return inv_id
+
+    def edit_invoice(self, inv_id, contact_id, d, lines, due_date=None, memo="", reference="", apply_levy=True,
+                     wht=0.0, wht_rate=0.0):
+        """Rework an invoice or bill that has already been saved (and maybe sent): same number, new details.
+        Its old accounting entries and stock movements are replaced by new ones, receipts already applied stay
+        applied, and the change is kept in the audit trail with a revision number."""
+        self.guard_write("post")
+        inv = self.one("SELECT * FROM invoices WHERE id=?", (inv_id,))
+        if not inv:
+            raise AccError("Document not found.")
+        if inv["status"] == "void":
+            raise AccError(f"{inv['number']} is void and cannot be edited.")
+        self.check_period(inv["date"])
+        word = "receipts" if inv["kind"] == "sale" else "payments"
+        allocs = self.q("SELECT a.amount, p.number FROM allocations a JOIN payments p ON p.id=a.payment_id "
+                        "WHERE a.invoice_id=? AND p.status<>'void'", (inv_id,))
+        cash = r2(sum(a["amount"] for a in allocs))
+        if allocs and contact_id != inv["contact_id"]:
+            raise AccError(f"{inv['number']} has {word} applied ({', '.join(a['number'] for a in allocs)}), so the "
+                           f"{'customer' if inv['kind'] == 'sale' else 'supplier'} cannot be changed. "
+                           f"Delete those {word} first.")
+        try:
+            old = [inv["entry_id"]] + [r["id"] for r in self.q(
+                "SELECT id FROM journal_entries WHERE source_type='wht' AND source_id=?", (inv_id,))]
+            self._delete_entries(old)
+            for m in self.q("SELECT * FROM stock_moves WHERE source_id=? AND source_type IN ('sale','bill')",
+                            (inv_id,)):
+                self.conn.execute("UPDATE items SET qty_on_hand=qty_on_hand-? WHERE id=?", (m["qty"], m["item_id"]))
+                self.conn.execute("DELETE FROM stock_moves WHERE id=?", (m["id"],))
+            self.conn.execute("DELETE FROM invoice_lines WHERE invoice_id=?", (inv_id,))
+            lines, t = self._prepare_invoice(inv["kind"], contact_id, d, lines, False, apply_levy)
+            wht, wht_rate = self._wht_for(inv["kind"], t["subtotal"], wht, wht_rate)
+            if cash - r2(t["total"] - wht) > EPS:
+                raise AccError(f"MWK {cash:,.2f} has already been {'received' if inv['kind'] == 'sale' else 'paid'} "
+                               f"on {inv['number']} ({', '.join(a['number'] for a in allocs)}). The new total less "
+                               f"withholding tax ({t['total'] - wht:,.2f}) cannot be less than that. "
+                               f"Edit or delete the {word[:-1]} first.")
+            due_date = due_date or (date.fromisoformat(d) + timedelta(days=30)).isoformat()
+            self.conn.execute(
+                "UPDATE invoices SET contact_id=?, date=?, due_date=?, subtotal=?, vat=?, total=?, discount=?, levy=?, "
+                "memo=?, reference=?, wht=0, wht_rate=?, amount_paid=?, revision=COALESCE(revision,0)+1, "
+                "edited_at=? WHERE id=?",
+                (contact_id, d, due_date, t["subtotal"], t["vat"], t["total"], t["discount"], t["levy"], memo,
+                 reference, wht_rate, cash, datetime.now().isoformat(timespec="seconds"), inv_id))
+            self._post_invoice(inv_id, inv["kind"], inv["number"], contact_id, d, lines, t)
+            if wht:
+                self._post_wht(inv_id, wht, d)
+            self._refresh_status(inv_id)
+            rev = self.val("SELECT revision FROM invoices WHERE id=?", (inv_id,), 1)
+            self.audit("edit", "invoice" if inv["kind"] == "sale" else "bill", inv_id,
+                       f"{inv['number']} revision {rev}: total {inv['total']:,.2f} -> {t['total']:,.2f}")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return inv_id
+
+    def _post_wht(self, inv_id, amount, d):
+        """Post withholding tax on a customer invoice: Dr Withholding Tax Receivable, Cr Debtors (no commit)."""
+        inv = self.one("SELECT * FROM invoices WHERE id=?", (inv_id,))
+        cname = self.val("SELECT name FROM contacts WHERE id=?", (inv["contact_id"],))
+        self.post_entry(d, f"Withholding tax on {inv['number']} - {cname}",
+                        [{"account_id": self.account_by_subtype("wht_receivable")["id"], "debit": amount,
+                          "description": f"WHT {inv['number']}"},
+                         {"account_id": self.account_by_subtype("receivable")["id"], "credit": amount,
+                          "description": f"WHT {inv['number']}"}], "wht", inv_id, ref=inv["number"], commit=False)
+        self.conn.execute("UPDATE invoices SET wht=COALESCE(wht,0)+?, amount_paid=amount_paid+? WHERE id=?",
+                          (amount, amount, inv_id))
+        self._refresh_status(inv_id)
 
     def add_invoice_wht(self, inv_id, amount, d=None):
         """Withholding tax the customer deducts from an invoice, typed in manually.
@@ -1011,15 +1131,7 @@ class Books:
             raise AccError(f"Withholding tax cannot be more than the balance due "
                            f"({inv['total'] - inv['amount_paid']:,.2f}).")
         d = d or today()
-        cname = self.val("SELECT name FROM contacts WHERE id=?", (inv["contact_id"],))
-        self.post_entry(d, f"Withholding tax on {inv['number']} - {cname}",
-                        [{"account_id": self.account_by_subtype("wht_receivable")["id"], "debit": amount,
-                          "description": f"WHT {inv['number']}"},
-                         {"account_id": self.account_by_subtype("receivable")["id"], "credit": amount,
-                          "description": f"WHT {inv['number']}"}], "wht", inv_id, ref=inv["number"], commit=False)
-        self.conn.execute("UPDATE invoices SET wht=COALESCE(wht,0)+?, amount_paid=amount_paid+? WHERE id=?",
-                          (amount, amount, inv_id))
-        self._refresh_status(inv_id)
+        self._post_wht(inv_id, amount, d)
         self.audit("wht", "invoice", inv_id, f"{inv['number']} {amount:,.2f}")
         self.conn.commit()
 
@@ -1084,19 +1196,31 @@ class Books:
                      apply_levy=True):
         """A quotation posts nothing; it can later be turned into an invoice."""
         self.guard_write("post")
-        if not contact_id:
-            raise AccError("Choose a customer.")
-        date.fromisoformat(d)
-        levy_rate = self.levy_rate if apply_levy else 0.0
-        lines = self._calc_lines(lines, prices_inc_vat, levy_rate)
-        t = self.totals(lines)
-        valid_until = valid_until or (date.fromisoformat(d) + timedelta(days=30)).isoformat()
+        lines, t, valid_until = self._prepare_quote(contact_id, d, lines, valid_until, prices_inc_vat, apply_levy)
         number = self.next_number("quote")
         qid = self.conn.execute(
             "INSERT INTO quotes(number,contact_id,date,valid_until,subtotal,discount,vat,levy,total,prices_inc_vat,"
             "apply_levy,memo,reference,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (number, contact_id, d, valid_until, t["subtotal"], t["discount"], t["vat"], t["levy"], t["total"],
              1 if prices_inc_vat else 0, 1 if apply_levy else 0, memo, reference, self.username)).lastrowid
+        self._insert_quote_lines(qid, lines)
+        self.audit("create", "quote", qid, f"{number} {t['total']:,.2f}")
+        self.conn.commit()
+        return qid
+
+    def _prepare_quote(self, contact_id, d, lines, valid_until, prices_inc_vat, apply_levy):
+        if not contact_id:
+            raise AccError("Choose a customer.")
+        try:
+            date.fromisoformat(d)
+        except ValueError:
+            raise AccError("Dates must be in the format YYYY-MM-DD.")
+        levy_rate = self.levy_rate if apply_levy else 0.0
+        lines = self._calc_lines(lines, prices_inc_vat, levy_rate)
+        valid_until = valid_until or (date.fromisoformat(d) + timedelta(days=30)).isoformat()
+        return lines, self.totals(lines), valid_until
+
+    def _insert_quote_lines(self, qid, lines):
         for l in lines:
             item = self.one("SELECT * FROM items WHERE id=?", (l["item_id"],)) if l.get("item_id") else None
             acc = l.get("account_id") or (item["income_account_id"] if item else None)
@@ -1106,8 +1230,33 @@ class Books:
                 (qid, l.get("item_id"), l.get("description") or (item["name"] if item else ""), l["qty"],
                  l["unit_price"], l["discount_pct"], l["discount_amt"], l["vat_rate"], acc, l.get("department_id"),
                  l["net"], l["vat"], l["levy"], l.get("line_date") or ""))
-        self.audit("create", "quote", qid, f"{number} {t['total']:,.2f}")
-        self.conn.commit()
+
+    def edit_quote(self, qid, contact_id, d, lines, valid_until=None, memo="", reference="", apply_levy=True):
+        """Rework a quotation that has been saved or sent. Keeps its number; posts nothing."""
+        self.guard_write("post")
+        q = self.quote(qid)
+        if not q:
+            raise AccError("Quotation not found.")
+        if q["status"] == "invoiced":
+            inv = self.val("SELECT number FROM invoices WHERE id=?", (q["invoice_id"],), "")
+            raise AccError(f"{q['number']} has already been turned into invoice {inv}. Edit the invoice instead.")
+        lines, t, valid_until = self._prepare_quote(contact_id, d, lines, valid_until, False, apply_levy)
+        try:
+            self.conn.execute("DELETE FROM quote_lines WHERE quote_id=?", (qid,))
+            self.conn.execute(
+                "UPDATE quotes SET contact_id=?, date=?, valid_until=?, subtotal=?, discount=?, vat=?, levy=?, total=?, "
+                "prices_inc_vat=0, apply_levy=?, memo=?, reference=?, revision=COALESCE(revision,0)+1, edited_at=? "
+                "WHERE id=?",
+                (contact_id, d, valid_until, t["subtotal"], t["discount"], t["vat"], t["levy"], t["total"],
+                 1 if apply_levy else 0, memo, reference, datetime.now().isoformat(timespec="seconds"), qid))
+            self._insert_quote_lines(qid, lines)
+            rev = self.val("SELECT revision FROM quotes WHERE id=?", (qid,), 1)
+            self.audit("edit", "quote", qid, f"{q['number']} revision {rev}: total {q['total']:,.2f} -> "
+                                             f"{t['total']:,.2f}")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return qid
 
     def quote(self, qid):
@@ -1159,11 +1308,7 @@ class Books:
         return inv_id
 
     # ------------------------------------------------------------ receipts & payments
-    def record_payment(self, kind, contact_id, d, account_id, amount, allocations=None, method="",
-                       reference="", memo="", wht=0.0):
-        """kind 'receipt' (from customer) or 'payment' (to supplier).
-        allocations: {invoice_id: amount}. Unallocated money stays on account (credit)."""
-        self.guard_write("post")
+    def _check_payment(self, kind, contact_id, account_id, amount, wht, allocations):
         if kind == "payment":
             self.need_module("purchases")
         amount = r2(amount)
@@ -1171,6 +1316,8 @@ class Books:
             raise AccError("Amount must be greater than zero.")
         if not account_id:
             raise AccError("Choose the bank, cash or mobile money account.")
+        if not contact_id:
+            raise AccError("Choose a customer." if kind == "receipt" else "Choose a supplier.")
         wht = r2(wht)
         if wht < 0:
             raise AccError("Withholding tax cannot be negative.")
@@ -1185,12 +1332,9 @@ class Books:
                 raise AccError("Allocation refers to an invalid document.")
             if amt - r2(inv["total"] - inv["amount_paid"]) > EPS:
                 raise AccError(f"{inv['number']} has only {inv['total'] - inv['amount_paid']:,.2f} outstanding.")
-        number = self.next_number(kind)
-        pid = self.conn.execute(
-            "INSERT INTO payments(kind,number,contact_id,date,account_id,amount,method,reference,memo,created_by,wht) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (kind, number, contact_id, d, account_id, amount, method, reference, memo, self.username,
-             wht)).lastrowid
+        return amount, wht, settled, allocations
+
+    def _post_payment(self, pid, kind, number, contact_id, d, account_id, amount, wht, settled):
         cname = self.val("SELECT name FROM contacts WHERE id=?", (contact_id,))
         if kind == "receipt":
             ctrl = self.account_by_subtype("receivable")["id"]
@@ -1209,11 +1353,82 @@ class Books:
         eid = self.post_entry(d, f"{'Receipt' if kind == 'receipt' else 'Payment'} {number} - {cname}", lines,
                               kind, pid, ref=number, commit=False)
         self.conn.execute("UPDATE payments SET entry_id=? WHERE id=?", (eid, pid))
+        return eid
+
+    def record_payment(self, kind, contact_id, d, account_id, amount, allocations=None, method="",
+                       reference="", memo="", wht=0.0):
+        """kind 'receipt' (from customer) or 'payment' (to supplier).
+        allocations: {invoice_id: amount}. Unallocated money stays on account (credit)."""
+        self.guard_write("post")
+        amount, wht, settled, allocations = self._check_payment(kind, contact_id, account_id, amount, wht,
+                                                                allocations)
+        number = self.next_number(kind)
+        pid = self.conn.execute(
+            "INSERT INTO payments(kind,number,contact_id,date,account_id,amount,method,reference,memo,created_by,wht) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (kind, number, contact_id, d, account_id, amount, method, reference, memo, self.username,
+             wht)).lastrowid
+        try:
+            self._post_payment(pid, kind, number, contact_id, d, account_id, amount, wht, settled)
+        except Exception:
+            self.conn.rollback()
+            raise
         for inv_id, amt in allocations.items():
             self._allocate(pid, inv_id, amt)
         self.audit("create", kind, pid, f"{number} {amount:,.2f}")
         self.conn.commit()
         return pid
+
+    def payment(self, payment_id):
+        return self.one("SELECT * FROM payments WHERE id=?", (payment_id,))
+
+    def payment_allocations(self, payment_id) -> dict:
+        """{invoice_id: amount} applied by a receipt or payment."""
+        return {r["invoice_id"]: r["amount"] for r in
+                self.q("SELECT invoice_id, SUM(amount) amount FROM allocations WHERE payment_id=? "
+                       "GROUP BY invoice_id", (payment_id,))}
+
+    def edit_payment(self, payment_id, contact_id, d, account_id, amount, allocations=None, method="",
+                     reference="", memo=None, wht=None):
+        """Rework a receipt or supplier payment: same number, new amount/date/account/allocations.
+        The invoices it paid are re-calculated."""
+        self.guard_write("post")
+        p = self.payment(payment_id)
+        if not p:
+            raise AccError("Payment not found.")
+        if p["status"] == "void":
+            raise AccError(f"{p['number']} is void and cannot be edited.")
+        if self.one("SELECT 1 FROM journal_lines WHERE entry_id=? AND rec_id IS NOT NULL", (p["entry_id"],)):
+            raise AccError(f"{p['number']} is part of a bank reconciliation and cannot be edited.")
+        self.check_period(p["date"])
+        self.check_period(d)
+        wht = (p["wht"] or 0) if wht is None else wht
+        memo = (p["memo"] or "") if memo is None else memo
+        try:
+            for a in self.q("SELECT * FROM allocations WHERE payment_id=?", (payment_id,)):
+                self.conn.execute("UPDATE invoices SET amount_paid=amount_paid-? WHERE id=?",
+                                  (a["amount"], a["invoice_id"]))
+                self._refresh_status(a["invoice_id"])
+            self.conn.execute("DELETE FROM allocations WHERE payment_id=?", (payment_id,))
+            self._delete_entries([p["entry_id"]])
+            amount, wht, settled, allocations = self._check_payment(p["kind"], contact_id, account_id, amount, wht,
+                                                                    allocations)
+            self.conn.execute(
+                "UPDATE payments SET contact_id=?, date=?, account_id=?, amount=?, method=?, reference=?, memo=?, "
+                "wht=?, revision=COALESCE(revision,0)+1, edited_at=? WHERE id=?",
+                (contact_id, d, account_id, amount, method, reference, memo, wht,
+                 datetime.now().isoformat(timespec="seconds"), payment_id))
+            self._post_payment(payment_id, p["kind"], p["number"], contact_id, d, account_id, amount, wht, settled)
+            for inv_id, amt in allocations.items():
+                self._allocate(payment_id, inv_id, amt)
+            rev = self.val("SELECT revision FROM payments WHERE id=?", (payment_id,), 1)
+            self.audit("edit", p["kind"], payment_id, f"{p['number']} revision {rev}: {p['amount']:,.2f} -> "
+                                                      f"{amount:,.2f}")
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return payment_id
 
     def _allocate(self, pid, inv_id, amt):
         self.conn.execute("INSERT INTO allocations(payment_id,invoice_id,amount) VALUES(?,?,?)", (pid, inv_id, amt))
@@ -1282,8 +1497,9 @@ class Books:
         """Direct spend from a bank/cash account. lines: {account_id, amount, vat_rate, department_id, description}"""
         self.guard_write("post")
         je, total, vat_total = [], 0.0, 0.0
+        no_vat = not self.claims_input_vat
         for l in lines:
-            amt, rate = r2(l.get("amount")), float(l.get("vat_rate") or 0)
+            amt, rate = r2(l.get("amount")), (0.0 if no_vat else float(l.get("vat_rate") or 0))
             if amt <= 0:
                 continue
             if rate:
@@ -1563,8 +1779,9 @@ class Books:
                                (start, end), 0))
         levy = r2(self.val("SELECT SUM(l.levy) FROM invoice_lines l JOIN invoices i ON i.id=l.invoice_id "
                            "WHERE i.kind='sale' AND i.status<>'void' AND i.date BETWEEN ? AND ?", (start, end), 0))
-        rows.append({"agency": "Ministry of Tourism", "name": f"Tourism Levy {levy_rate:g}% (Sales)",
-                     "rate": levy_rate, "net": levy_net, "tax": levy})
+        if levy_rate or levy:
+            rows.append({"agency": "Ministry of Tourism", "name": f"Tourism Levy {levy_rate:g}% (Sales)",
+                         "rate": levy_rate, "net": levy_net, "tax": levy})
         for r in self.q("SELECT l.vat_rate AS rate, SUM(l.net) AS net, SUM(l.vat) AS vat FROM invoice_lines l "
                         "JOIN invoices i ON i.id=l.invoice_id WHERE i.kind='sale' AND i.status<>'void' "
                         "AND i.date BETWEEN ? AND ? GROUP BY l.vat_rate ORDER BY l.vat_rate DESC", (start, end)):

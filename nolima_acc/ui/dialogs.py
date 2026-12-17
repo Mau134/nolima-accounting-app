@@ -6,7 +6,8 @@ from tkinter import ttk
 from .. import config as C
 from ..services import AccError
 from .theme import f, money
-from .widgets import Dialog, FormDialog, LinesEditor, Table, confirm, error, num, valid_date
+from .widgets import (Dialog, FormDialog, LinesEditor, Table, WrapFrame, confirm, download_pdf, error, num,
+                      valid_date)
 
 
 def contact_form(parent, books, kind, contact=None):
@@ -26,26 +27,46 @@ def contact_form(parent, books, kind, contact=None):
     return FormDialog(parent, title.title(), fields, save).show()
 
 
-class _Header(ttk.Frame):
-    """Row of labelled inputs used at the top of document dialogs."""
+class _Header(WrapFrame):
+    """Row of labelled inputs at the top of document dialogs; wraps on small screens."""
 
     def __init__(self, parent):
-        super().__init__(parent, style="Card.TFrame")
+        super().__init__(parent, bg=C.CARD, gap=10, pady=(0, 10))
         self.col = 0
 
     def add(self, label, widget):
-        ttk.Label(self, text=label, style="CardMuted.TLabel").grid(row=0, column=self.col, sticky="w", padx=(0, 10))
-        widget.grid(row=1, column=self.col, sticky="ew", padx=(0, 10), pady=(2, 10))
+        sub = ttk.Frame(self, style="Card.TFrame")
+        ttk.Label(sub, text=label, style="CardMuted.TLabel").pack(anchor="w")
+        widget.pack(in_=sub, anchor="w", pady=(2, 0))
+        widget.lift(sub)
+        sub.pack(side="left")
         self.col += 1
         return widget
 
 
 class InvoiceDialog(Dialog):
-    """kind: 'sale' | 'bill' | 'quote'; cash=True makes a cash sale (paid immediately)."""
+    """kind: 'sale' | 'bill' | 'quote'; cash=True makes a cash sale (paid immediately).
+    doc_id: an existing invoice, bill or quotation to rework (edit mode)."""
 
-    def __init__(self, parent, books, kind="sale", cash=False):
+    def __init__(self, parent, books, kind="sale", cash=False, doc_id=None):
         titles = {"sale": "New invoice", "bill": "New supplier bill", "quote": "New quotation"}
-        super().__init__(parent, "Cash sale" if cash else titles[kind], width=980)
+        self.doc_id = doc_id
+        self.doc = None
+        if doc_id:
+            cash = False
+            self.doc = books.quote(doc_id) if kind == "quote" else books.invoice(doc_id)
+            if not self.doc:
+                raise AccError("Document not found.")
+            if kind != "quote" and self.doc["status"] == "void":
+                raise AccError(f"{self.doc['number']} is void and cannot be edited.")
+            if kind == "quote" and self.doc["status"] == "invoiced":
+                raise AccError(f"{self.doc['number']} has already been turned into an invoice. "
+                               "Edit the invoice instead.")
+            word = {"sale": "invoice", "bill": "supplier bill", "quote": "quotation"}[kind]
+            title = f"Edit {word} {self.doc['number']}"
+        else:
+            title = "Cash sale" if cash else titles[kind]
+        super().__init__(parent, title, width=980)
         self.books, self.kind, self.cash = books, kind, cash
         sale_like = kind in ("sale", "quote")
         self.ckind = "customer" if sale_like else "supplier"
@@ -54,8 +75,7 @@ class InvoiceDialog(Dialog):
         self.contact = tk.StringVar()
         self.contact_cb = hdr.add("Customer" if sale_like else "Supplier",
                                   ttk.Combobox(hdr, textvariable=self.contact, state="readonly", width=30))
-        ttk.Button(hdr, text="+ New", command=self.new_contact).grid(row=1, column=hdr.col, padx=(0, 16), pady=(2, 10))
-        hdr.col += 1
+        hdr.add(" ", ttk.Button(hdr, text="+ New", command=self.new_contact))
         self.date = tk.StringVar(value=date.today().isoformat())
         hdr.add("Date", ttk.Entry(hdr, textvariable=self.date, width=12))
         self.due = tk.StringVar(value=(date.today() + timedelta(days=30)).isoformat())
@@ -68,14 +88,17 @@ class InvoiceDialog(Dialog):
             self.bank = tk.StringVar(value=self.banks[0][1] if self.banks else "")
             hdr.add("Paid into", ttk.Combobox(hdr, textvariable=self.bank, values=[b[1] for b in self.banks],
                                               state="readonly", width=26))
-        opts = ttk.Frame(self.body, style="Card.TFrame")
+        opts = WrapFrame(self.body, bg=C.CARD, gap=8)
         opts.pack(fill="x")
         self.levy_rate = books.levy_rate if sale_like else 0.0
         self.levy_on = tk.BooleanVar(value=self.levy_rate > 0)
         self.inc = tk.BooleanVar(value=False)  # prices are always before VAT and levy
-        ttk.Label(opts, text="Prices are before VAT" + (" and levy" if self.levy_rate else "") +
-                  "; VAT" + (" and levy are" if self.levy_rate else " is") + " calculated on the subtotal.",
-                  style="CardMuted.TLabel").pack(side="left")
+        if kind == "bill" and not books.claims_input_vat:
+            hint = "No VAT on purchases: enter the full amount the supplier charged."
+        else:
+            hint = ("Prices are before VAT" + (" and levy" if self.levy_rate else "") + "; VAT" +
+                    (" and levy are" if self.levy_rate else " is") + " calculated on the subtotal.")
+        ttk.Label(opts, text=hint, style="CardMuted.TLabel").pack(side="left")
         if self.levy_rate:
             ttk.Checkbutton(opts, text=f"Charge tourism levy ({self.levy_rate:g}%)", variable=self.levy_on,
                             style="Card.TCheckbutton", command=self.update_totals).pack(side="left", padx=18)
@@ -91,20 +114,25 @@ class InvoiceDialog(Dialog):
         m.pack(fill="x", pady=(4, 0))
         ttk.Label(m, text="Notes", style="CardMuted.TLabel").pack(side="left")
         ttk.Entry(m, textvariable=self.memo).pack(side="left", fill="x", expand=True, padx=8)
-        # withholding tax: typed in by hand, customer invoices only
-        self.wht = tk.StringVar()
+        # withholding tax: optional, customer invoices only. Calculated on the subtotal and posted to the
+        # Withholding Tax account; it is not printed on the invoice.
+        self.wht_on = tk.BooleanVar(value=False)
+        self.wht_rate = tk.StringVar(value=f"{books.wht_rate:g}")
         if kind == "sale" and not cash:
-            wf = ttk.Frame(self.body, style="Card.TFrame")
+            wf = WrapFrame(self.body, bg=C.CARD, gap=8)
             wf.pack(fill="x", pady=(8, 0))
-            ttk.Label(wf, text="Withholding tax deducted by customer (MWK)", style="CardMuted.TLabel").pack(side="left")
-            e = ttk.Entry(wf, textvariable=self.wht, width=14)
-            e.pack(side="left", padx=8)
+            ttk.Checkbutton(wf, text="Deduct withholding tax at", variable=self.wht_on, style="Card.TCheckbutton",
+                            command=self.update_totals).pack(side="left")
+            e = ttk.Entry(wf, textvariable=self.wht_rate, width=5)
+            e.pack(side="left", padx=(4, 2))
             e.bind("<KeyRelease>", lambda ev: self.update_totals())
-            ttk.Label(wf, text="Optional", style="CardMuted.TLabel").pack(side="left", padx=4)
-        # part payment at the time of invoicing
+            ttk.Label(wf, text="% of the subtotal", style="Card.TLabel").pack(side="left")
+            ttk.Label(wf, text="Optional: untick for exempt customers. Not printed on the invoice; it goes to "
+                               "Withholding Tax Receivable.", style="CardMuted.TLabel").pack(side="left", padx=10)
+        # part payment at the time of invoicing (new documents only; when editing, use Receive payment)
         self.paid_now = tk.StringVar()
-        if kind in ("sale", "bill") and not cash:
-            pp = ttk.Frame(self.body, style="Card.TFrame")
+        if kind in ("sale", "bill") and not cash and not doc_id:
+            pp = WrapFrame(self.body, bg=C.CARD, gap=8)
             pp.pack(fill="x", pady=(8, 0))
             ttk.Label(pp, text="Part payment now (optional)" if kind == "sale" else "Amount paid now (optional)",
                       style="CardMuted.TLabel").pack(side="left")
@@ -121,14 +149,57 @@ class InvoiceDialog(Dialog):
                       ).pack(anchor="w", pady=(2, 0))
         self.totals = ttk.Label(self.body, text="", style="Card.TLabel", font=f(11, "bold"))
         self.totals.pack(anchor="e", pady=(12, 0))
-        ttk.Button(self.buttons, text="Save and print", command=lambda: self.save(True)).pack(side="right")
-        ttk.Button(self.buttons, text="Save", style="Primary.TButton", command=self.save).pack(side="right", padx=8)
+        save_word = "Save changes" if doc_id else "Save"
+        ttk.Button(self.buttons, text=f"{save_word} and print", command=lambda: self.save(True)).pack(side="right")
+        ttk.Button(self.buttons, text=f"{save_word} and download PDF",
+                   command=lambda: self.save("pdf")).pack(side="right", padx=(0, 8))
+        ttk.Button(self.buttons, text=save_word, style="Primary.TButton", command=self.save).pack(side="right", padx=8)
         ttk.Button(self.buttons, text="Cancel", command=self.destroy).pack(side="right")
         self.load_contacts()
+        if self.doc:
+            self.load_document()
         self.update_totals()
 
-    def load_contacts(self, select_id=None):
+    def load_document(self):
+        """Fill the dialog from the document being edited."""
+        d = self.doc
+        self.load_contacts(d["contact_id"], include_hidden=True)
+        self.date.set(d["date"])
+        self.due.set((d["valid_until"] if self.kind == "quote" else d["due_date"]) or "")
+        self.ref.set(d["reference"] or "")
+        self.memo.set(d["memo"] or "")
+        if self.kind == "quote":
+            self.levy_on.set(bool(d["apply_levy"]) and self.levy_rate > 0)
+            rows = self.books.quote_lines(d["id"])
+        else:
+            self.levy_on.set((d["levy"] or 0) > 0 and self.levy_rate > 0)
+            rows = self.books.invoice_lines(d["id"])
+            wht = d["wht"] or 0
+            if wht:
+                self.wht_on.set(True)
+                rate = d["wht_rate"] or (round(wht / d["subtotal"] * 100, 2) if d["subtotal"] else 0)
+                self.wht_rate.set(f"{rate:g}")
+        self.lines.lines = [{"item_id": l["item_id"], "account_id": l["account_id"],
+                             "department_id": l["department_id"], "description": l["description"] or "",
+                             "qty": l["qty"], "unit_price": l["unit_price"], "vat_rate": l["vat_rate"],
+                             "discount_pct": l["discount_pct"] or 0, "line_date": l["line_date"] or ""}
+                            for l in rows]
+        self.lines.refresh()
+
+    def wht_percent(self):
+        if not (self.kind == "sale" and not self.cash and self.wht_on.get()):
+            return 0.0
+        rate = num(self.wht_rate.get().rstrip("%"))
+        if rate <= 0 or rate >= 100:
+            raise AccError("Enter a withholding tax rate between 0 and 100 percent, or untick withholding tax.")
+        return rate
+
+    def load_contacts(self, select_id=None, include_hidden=False):
         self.contacts = [(c["id"], c["name"]) for c in self.books.contacts(self.ckind)]
+        if include_hidden and select_id and all(c[0] != select_id for c in self.contacts):
+            c = self.books.one("SELECT id, name FROM contacts WHERE id=?", (select_id,))
+            if c:
+                self.contacts.append((c["id"], c["name"]))
         self.contact_cb.configure(values=[c[1] for c in self.contacts])
         if select_id:
             self.contact.set(next(c[1] for c in self.contacts if c[0] == select_id))
@@ -160,11 +231,11 @@ class InvoiceDialog(Dialog):
             parts.append(f"Levy {money(t['levy'])}")
         parts.append(f"Total MWK {money(t['total'])}")
         try:
-            w = num(self.wht.get()) if self.wht.get().strip() else 0
-        except ValueError:
+            w = self.books.wht_amount(t["subtotal"], self.wht_percent())
+        except (AccError, ValueError):
             w = 0
         if w:
-            parts.append(f"Less WHT {money(w)}   Customer pays {money(t['total'] - w)}")
+            parts.append(f"WHT {money(w)} (not printed)   Customer pays {money(t['total'] - w)}")
         self.totals.configure(text="    ".join(parts))
 
     def save(self, print_after=False):
@@ -173,7 +244,15 @@ class InvoiceDialog(Dialog):
             if not valid_date(self.date.get()) or (not self.cash and not valid_date(self.due.get())):
                 raise AccError("Dates must be in the format YYYY-MM-DD.")
             levy = bool(self.levy_on.get())
-            if self.kind == "quote":
+            if self.doc_id and self.kind == "quote":
+                doc_id = self.books.edit_quote(self.doc_id, cid, self.date.get(), self.lines.lines, self.due.get(),
+                                               self.memo.get(), self.ref.get(), levy)
+            elif self.doc_id:
+                doc_id = self.books.edit_invoice(self.doc_id, cid, self.date.get(), self.lines.lines,
+                                                 due_date=self.due.get(), memo=self.memo.get(),
+                                                 reference=self.ref.get(), apply_levy=levy,
+                                                 wht_rate=self.wht_percent())
+            elif self.kind == "quote":
                 doc_id = self.books.create_quote(cid, self.date.get(), self.lines.lines, self.due.get(),
                                                  self.memo.get(), self.ref.get(), False, levy)
             elif self.cash:
@@ -190,18 +269,18 @@ class InvoiceDialog(Dialog):
                     bank = next((b[0] for b in self.banks if b[1] == self.pp_bank.get()), None)
                     paid = {"amount": amt, "account_id": bank, "method": self.pp_method.get(),
                             "reference": self.ref.get()}
-                w = num(self.wht.get()) if self.wht.get().strip() else 0
-                if w < 0:
-                    raise AccError("Withholding tax cannot be negative.")
                 doc_id = self.books.create_invoice(self.kind, cid, self.date.get(), self.lines.lines,
                                                    due_date=self.due.get(), memo=self.memo.get(),
                                                    reference=self.ref.get(), prices_inc_vat=False,
-                                                   apply_levy=levy, paid_now=paid, wht=w)
+                                                   apply_levy=levy, paid_now=paid, wht_rate=self.wht_percent())
         except (AccError, ValueError) as exc:
             error(self, exc)
             return
         self.result = doc_id
-        if print_after:
+        if print_after == "pdf":
+            self.withdraw()
+            download_pdf(self.master, self.books, "quote" if self.kind == "quote" else "invoice", doc_id)
+        elif print_after:
             from .. import printing
             (printing.print_quote if self.kind == "quote" else printing.print_invoice)(self.books, doc_id)
         self.destroy()
@@ -210,9 +289,21 @@ class InvoiceDialog(Dialog):
 class PaymentDialog(Dialog):
     """Customer receipt ('receipt') or supplier payment ('payment'), allocated oldest-first."""
 
-    def __init__(self, parent, books, kind="receipt", contact_id=None, invoice_id=None):
-        super().__init__(parent, "Receive payment" if kind == "receipt" else "Pay supplier", width=820)
+    def __init__(self, parent, books, kind="receipt", contact_id=None, invoice_id=None, payment_id=None):
+        self.pay = books.payment(payment_id) if payment_id else None
+        if payment_id:
+            if not self.pay:
+                raise AccError("Payment not found.")
+            if self.pay["status"] == "void":
+                raise AccError(f"{self.pay['number']} is void and cannot be edited.")
+            kind, contact_id = self.pay["kind"], self.pay["contact_id"]
+            title = f"Edit {'receipt' if kind == 'receipt' else 'payment'} {self.pay['number']}"
+        else:
+            title = "Receive payment" if kind == "receipt" else "Pay supplier"
+        super().__init__(parent, title, width=820)
         self.books, self.kind = books, kind
+        # when editing: what this payment applied before, so those invoices can be paid again
+        self.prior = books.payment_allocations(payment_id) if payment_id else {}
         self.ckind = "customer" if kind == "receipt" else "supplier"
         self.inv_kind = "sale" if kind == "receipt" else "bill"
         self.invoice_first = invoice_id
@@ -252,10 +343,26 @@ class PaymentDialog(Dialog):
                                        ("bal", "Outstanding", 110, "e"), ("apply", "Will apply", 110, "e")], height=7)
         self.table.pack(fill="both", expand=True)
         self.table.tree.bind("<<TreeviewSelect>>", lambda e: self.preview())
-        ttk.Button(self.buttons, text="Save and print", command=lambda: self.save(True)).pack(side="right")
-        ttk.Button(self.buttons, text="Save", style="Primary.TButton", command=self.save).pack(side="right", padx=8)
+        save_word = "Save changes" if self.pay else "Save"
+        ttk.Button(self.buttons, text=f"{save_word} and print", command=lambda: self.save(True)).pack(side="right")
+        ttk.Button(self.buttons, text=f"{save_word} and download PDF",
+                   command=lambda: self.save("pdf")).pack(side="right", padx=(0, 8))
+        ttk.Button(self.buttons, text=save_word, style="Primary.TButton", command=self.save).pack(side="right", padx=8)
         ttk.Button(self.buttons, text="Cancel", command=self.destroy).pack(side="right")
         self.open_docs = []
+        if self.pay:
+            p = self.pay
+            if all(c[0] != p["contact_id"] for c in self.contacts):
+                c = books.one("SELECT id, name FROM contacts WHERE id=?", (p["contact_id"],))
+                self.contacts.append((c["id"], c["name"]))
+                cb.configure(values=[c[1] for c in self.contacts])
+            self.date.set(p["date"])
+            acc = next((b[1] for b in self.banks if b[0] == p["account_id"]), None)
+            if acc:
+                self.bank.set(acc)
+            self.amount.set(f"{(p['amount'] or 0) + (p['wht'] or 0):.2f}")
+            self.method.set(p["method"] or "")
+            self.ref.set(p["reference"] or "")
         if contact_id:
             self.contact.set(next((c[1] for c in self.contacts if c[0] == contact_id), ""))
             self.load()
@@ -265,7 +372,20 @@ class PaymentDialog(Dialog):
 
     def load(self):
         cid = self.contact_id()
-        self.open_docs = sorted(self.books.invoices(self.inv_kind, "unpaid", cid), key=lambda r: (r["date"], r["id"]))
+        docs = [dict(r) for r in self.books.invoices(self.inv_kind, "unpaid", cid)]
+        if self.pay and cid == self.pay["contact_id"]:
+            # editing: give back what this payment applied, and list invoices it fully paid
+            have = {d["id"]: d for d in docs}
+            for inv_id, amt in self.prior.items():
+                if inv_id in have:
+                    have[inv_id]["balance"] = round(have[inv_id]["balance"] + amt, 2)
+                else:
+                    inv = self.books.invoice(inv_id)
+                    if inv and inv["status"] != "void":
+                        d = dict(inv)
+                        d["balance"] = round(inv["total"] - inv["amount_paid"] + amt, 2)
+                        docs.append(d)
+        self.open_docs = sorted(docs, key=lambda r: (0 if r["id"] in self.prior else 1, r["date"], r["id"]))
         if not self.amount.get():
             if self.invoice_first:
                 bal = next((d["balance"] for d in self.open_docs if d["id"] == self.invoice_first), 0)
@@ -294,7 +414,8 @@ class PaymentDialog(Dialog):
         return out
 
     def wht(self):
-        return 0.0  # withholding tax is entered on customer invoices, not on payments
+        # withholding tax is entered on customer invoices, not on payments (older payments keep theirs)
+        return (self.pay["wht"] or 0.0) if self.pay else 0.0
 
     def preview(self):
         try:
@@ -306,12 +427,21 @@ class PaymentDialog(Dialog):
         who = "withheld by the customer" if self.kind == "receipt" else "deducted and owed to MRA"
         self.cash_lbl.configure(text=f"Amount {word}: MWK {money(settled)}")
         alloc = self.allocations()
+        tree = self.table.tree
+        rows = [[d["number"], d["date"], d["due_date"], money(d["total"]), money(d["balance"]),
+                 money(alloc.get(d["id"], 0), True)] for d in self.open_docs]
+        ids = [str(d["id"]) for d in self.open_docs]
+        if sorted(tree.get_children()) == sorted(ids):
+            # Same documents as on screen: only rewrite the figures. Rebuilding the rows here changes the
+            # selection, the selection calls preview() again, and that never ends: the window stopped
+            # responding when the dialog was opened from "Record payment" on an invoice or a row was clicked.
+            for iid, vals in zip(ids, rows):
+                tree.item(iid, values=vals)
+            return
         sel = self.table.selected()
-        self.table.set_rows([[d["number"], d["date"], d["due_date"], money(d["total"]), money(d["balance"]),
-                              money(alloc.get(d["id"], 0), True)] for d in self.open_docs],
-                            ids=[d["id"] for d in self.open_docs])
-        if sel and self.table.tree.exists(sel):
-            self.table.tree.selection_set(sel)
+        self.table.set_rows(rows, ids=ids)
+        if sel and tree.exists(sel):
+            tree.selection_set(sel)
 
     def save(self, print_after=False):
         try:
@@ -319,14 +449,22 @@ class PaymentDialog(Dialog):
                 raise AccError("Dates must be in the format YYYY-MM-DD.")
             bank = next((b[0] for b in self.banks if b[1] == self.bank.get()), None)
             w = self.wht()
-            pid = self.books.record_payment(self.kind, self.contact_id(), self.date.get(), bank,
-                                            round(num(self.amount.get()) - w, 2), self.allocations(),
-                                            self.method.get(), self.ref.get(), wht=w)
+            if self.pay:
+                pid = self.books.edit_payment(self.pay["id"], self.contact_id(), self.date.get(), bank,
+                                              round(num(self.amount.get()) - w, 2), self.allocations(),
+                                              self.method.get(), self.ref.get(), wht=w)
+            else:
+                pid = self.books.record_payment(self.kind, self.contact_id(), self.date.get(), bank,
+                                                round(num(self.amount.get()) - w, 2), self.allocations(),
+                                                self.method.get(), self.ref.get(), wht=w)
         except (AccError, ValueError) as exc:
             error(self, exc)
             return
         self.result = pid
-        if print_after:
+        if print_after == "pdf":
+            self.withdraw()
+            download_pdf(self.master, self.books, "payment", pid)
+        elif print_after:
             from ..printing import print_payment
             print_payment(self.books, pid)
         self.destroy()
@@ -348,6 +486,9 @@ class ExpenseDialog(Dialog):
         hdr.add("Paid to (payee)", ttk.Entry(hdr, textvariable=self.payee, width=22))
         self.ref = tk.StringVar()
         hdr.add("Reference", ttk.Entry(hdr, textvariable=self.ref, width=14))
+        if not books.claims_input_vat:
+            ttk.Label(self.body, text="No VAT on purchases: enter the full amount paid.",
+                      style="CardMuted.TLabel").pack(anchor="w", pady=(6, 0))
         self.lines = LinesEditor(self.body, books, "expense")
         self.lines.pack(fill="both", expand=True, pady=8)
         ttk.Button(self.buttons, text="Save", style="Primary.TButton", command=self.save).pack(side="right")
@@ -412,7 +553,7 @@ class ReconcileDialog(Dialog):
         self.sbal = tk.StringVar()
         e2 = hdr.add("Statement closing balance", ttk.Entry(hdr, textvariable=self.sbal, width=16))
         e2.bind("<KeyRelease>", lambda ev: self.update_sum())
-        ttk.Button(hdr, text="Load", command=self.load).grid(row=1, column=hdr.col, pady=(2, 10))
+        hdr.add(" ", ttk.Button(hdr, text="Load", command=self.load))
         ttk.Label(self.body, text="Click lines that appear on the bank statement to tick them.",
                   style="CardMuted.TLabel").pack(anchor="w")
         self.table = Table(self.body, [("tick", "\u2713", 40, "center"), ("date", "Date", 90, "w"),

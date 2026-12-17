@@ -9,7 +9,8 @@ from ..services import ROLES, AccError, InUse, export_csv
 from .dialogs import (ExpenseDialog, InvoiceDialog, JournalDialog, PaymentDialog, ReconcileDialog,
                       contact_form)
 from .theme import f, money
-from .widgets import BarChart, Card, ColorTabs, FormDialog, Table, confirm, error, info, valid_date
+from .widgets import (BarChart, Card, ColorTabs, FormDialog, Table, WrapFrame, confirm, download_pdf, error, info,
+                      valid_date)
 
 
 class Page(ttk.Frame):
@@ -20,9 +21,9 @@ class Page(ttk.Frame):
         self.app, self.books = app, app.books
         top = ttk.Frame(self)
         top.pack(fill="x", pady=(0, 14))
-        ttk.Label(top, text=self.title, style="H1.TLabel").pack(side="left")
-        self.actions = ttk.Frame(top)
-        self.actions.pack(side="right")
+        ttk.Label(top, text=self.title, style="H1.TLabel").pack(side="left", anchor="n")
+        self.actions = WrapFrame(top, bg=C.BG, align="right")
+        self.actions.pack(side="left", fill="x", expand=True, padx=(16, 0))
 
     def action(self, text, cmd, primary=False):
         b = ttk.Button(self.actions, text=text, command=self._safe(cmd), style="Primary.TButton" if primary else "TButton")
@@ -63,7 +64,7 @@ LIST_LIMIT = 500  # rows shown per list; searching reaches older records
 
 
 def search_bar(parent, on_change, extra=None):
-    bar = ttk.Frame(parent, style="Card.TFrame")
+    bar = WrapFrame(parent, bg=C.CARD)
     bar.pack(fill="x", pady=(0, 8))
     v = tk.StringVar()
     ttk.Label(bar, text="Search", style="CardMuted.TLabel").pack(side="left")
@@ -98,6 +99,11 @@ class DashboardPage(ttk.Frame):
         self.app, self.books = app, app.books
         self.cv = tk.Canvas(self, highlightthickness=0, bd=0, bg="#0B2340")
         self.cv.pack(fill="both", expand=True)
+        self.vs = ttk.Scrollbar(self, orient="vertical", command=self.cv.yview)
+        self.cv.configure(yscrollcommand=self.vs.set)
+        self.cv.bind("<MouseWheel>", lambda e: self.cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.cv.bind("<Button-4>", lambda e: self.cv.yview_scroll(-3, "units"))
+        self.cv.bind("<Button-5>", lambda e: self.cv.yview_scroll(3, "units"))
         self.data = None
         self._job = None
         self._size = (0, 0)
@@ -122,8 +128,8 @@ class DashboardPage(ttk.Frame):
         L = {"pad": pad}
         ky = 96
         kh = 118
-        cols = 3 if W < 1060 else 6
-        rows = 6 // cols
+        cols = 2 if W < 700 else (3 if W < 1060 else 6)
+        rows = -(-6 // cols)
         kw = (W - 2 * pad - gap * (cols - 1)) / cols
         L["kpis"] = [(pad + (i % cols) * (kw + gap), ky + (i // cols) * (kh + gap),
                       pad + (i % cols) * (kw + gap) + kw, ky + (i // cols) * (kh + gap) + kh) for i in range(6)]
@@ -143,6 +149,17 @@ class DashboardPage(ttk.Frame):
         W, H = self.cv.winfo_width(), self.cv.winfo_height()
         if W < 50 or H < 50:
             return
+        # on short screens the dashboard keeps a readable height and scrolls
+        cols = 2 if W < 700 else (3 if W < 1060 else 6)
+        needed = 96 + (-(-6 // cols)) * 134 + 236 + 16 + 170 + 28
+        visible_h = H
+        H = max(H, needed)
+        self.cv.configure(scrollregion=(0, 0, W, H))
+        if H > visible_h + 1:
+            self.vs.place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
+        else:
+            self.vs.place_forget()
+            self.cv.yview_moveto(0)
         L = self._layout(W, H)
         boxes = L["kpis"] + [L["chart"], L["banks"], L["recent"]]
         if self._size != (W, H):
@@ -250,7 +267,12 @@ class DashboardPage(ttk.Frame):
         for b in self.data["banks"]:
             if y > y1 - 70:
                 break
-            cv.create_text(x0 + 22, y, text=b["name"], anchor="w", fill=self.TEXT, font=f(10), width=x1 - x0 - 170)
+            import tkinter.font as tkfont
+            fnt = tkfont.Font(font=f(10))
+            name, room = b["name"], max(40, x1 - x0 - 190)
+            while fnt.measure(name) > room and len(name) > 3:
+                name = name[:-2].rstrip() + "\u2026" if not name.endswith("\u2026") else name[:-2] + "\u2026"
+            cv.create_text(x0 + 22, y, text=name, anchor="w", fill=self.TEXT, font=f(10))
             cv.create_text(x1 - 22, y, text=money(b["balance"]), anchor="e", fill=self.TEXT, font=f(10, "bold"))
             cv.create_line(x0 + 22, y + 20, x1 - 22, y + 20, fill="#34506E")
             total += b["balance"]
@@ -310,13 +332,15 @@ class DocumentsPage(Page):
                               width=10, state="readonly")
             cb.pack(side="left")
             cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_docs())
-            actions = [("Print", self.print_doc), ("Record payment", self.pay_doc), ("View entry", self.view_entry),
+            actions = [("Edit", self.edit_doc), ("Print", self.print_doc), ("Download PDF", self.download_doc),
+                       ("Record payment", self.pay_doc), ("View entry", self.view_entry),
                        ("Void", self.void_doc), ("Delete", self.delete_doc)]
             if sale:
                 actions.insert(2, ("Withholding tax", self.add_wht))
             for text, cmd in actions:
                 ttk.Button(bar, text=text, command=self._safe(cmd),
-                           style="Danger.TButton" if text == "Delete" else "TButton").pack(side="right", padx=3)
+                           style={"Delete": "Danger.TButton", "Download PDF": "Primary.TButton"}.get(text, "TButton")
+                           ).pack(side="right", padx=3)
         self.search, _ = search_bar(t1, self.refresh_docs, extra)
         self.docs = Table(t1, [("num", "Number", 110, "w"), ("date", "Date", 95, "w"), ("due", "Due", 95, "w"),
                                ("c", "Customer" if sale else "Supplier", 240, "w"), ("ref", "Reference", 120, "w"),
@@ -331,7 +355,10 @@ class DocumentsPage(Page):
             ttk.Button(bar, text="Delete", style="Danger.TButton",
                        command=self._safe(self.delete_payment)).pack(side="right", padx=3)
             ttk.Button(bar, text="Void", command=self._safe(self.void_payment)).pack(side="right", padx=3)
+            ttk.Button(bar, text="Download PDF", style="Primary.TButton",
+                       command=self._safe(self.download_payment)).pack(side="right", padx=3)
             ttk.Button(bar, text="Print", command=self._safe(self.print_payment)).pack(side="right", padx=3)
+            ttk.Button(bar, text="Edit", command=self._safe(self.edit_payment)).pack(side="right", padx=3)
         self.psearch, _ = search_bar(t2, self.refresh_pays, extra2)
         self.pays = Table(t2, [("num", "Number", 110, "w"), ("date", "Date", 95, "w"), ("c", "Name", 240, "w"),
                                ("acc", "Account", 200, "w"), ("m", "Method", 110, "w"), ("ref", "Reference", 120, "w"),
@@ -365,9 +392,10 @@ class DocumentsPage(Page):
                 for text, cmd in [("Delete", self.delete_quote), ("Cancel", lambda: self.quote_status("cancelled")),
                                   ("Declined", lambda: self.quote_status("declined")),
                                   ("Accepted", lambda: self.quote_status("accepted")),
-                                  ("Print", self.print_quote), ("Convert to invoice", self.convert_quote)]:
+                                  ("Download PDF", self.download_quote), ("Print", self.print_quote),
+                                  ("Edit", self.edit_quote), ("Convert to invoice", self.convert_quote)]:
                     ttk.Button(bar, text=text, command=self._safe(cmd),
-                               style="Primary.TButton" if text.startswith("Convert") else "TButton"
+                               style="Primary.TButton" if text.startswith(("Convert", "Download")) else "TButton"
                                ).pack(side="right", padx=3)
             self.qsearch, _ = search_bar(t4, self.refresh_quotes, extra4)
             self.quotes = Table(t4, [("num", "Number", 110, "w"), ("date", "Date", 95, "w"),
@@ -401,6 +429,13 @@ class DocumentsPage(Page):
         if not i:
             raise AccError("Select a quotation first.")
         return int(i)
+
+    def edit_quote(self):
+        if self.app.open_dialog(InvoiceDialog, "quote", False, self._quote()):
+            self.refresh_quotes()
+
+    def download_quote(self):
+        download_pdf(self, self.books, "quote", self._quote())
 
     def print_quote(self):
         printing.print_quote(self.books, self._quote())
@@ -454,6 +489,15 @@ class DocumentsPage(Page):
             raise AccError("Select a document first.")
         return int(i)
 
+    def edit_doc(self):
+        self.app.open_dialog(InvoiceDialog, self.kind, False, self._doc())
+
+    def edit_payment(self):
+        self.app.open_dialog(PaymentDialog, self.pkind, None, None, self._pay())
+
+    def download_doc(self):
+        download_pdf(self, self.books, "invoice", self._doc())
+
     def print_doc(self):
         printing.print_invoice(self.books, self._doc())
 
@@ -505,6 +549,9 @@ class DocumentsPage(Page):
         if not i:
             raise AccError("Select a payment first.")
         return int(i)
+
+    def download_payment(self):
+        download_pdf(self, self.books, "payment", self._pay())
 
     def print_payment(self):
         printing.print_payment(self.books, self._pay())
@@ -563,7 +610,7 @@ class BankingPage(Page):
             self.action("Spend money", lambda: self.app.open_dialog(ExpenseDialog), True)
         c = Card(self, "Accounts")
         c.pack(fill="both", expand=True)
-        bar = ttk.Frame(c, style="Card.TFrame")
+        bar = WrapFrame(c, bg=C.CARD)
         bar.pack(fill="x", pady=(0, 8))
         ttk.Button(bar, text="Cash book", command=self._safe(self.cash_book)).pack(side="left")
         self.rec_btn = ttk.Button(bar, text="Reconcile", command=self._safe(self.reconcile))
@@ -741,7 +788,7 @@ class AccountingPage(Page):
         self.accts.pack(fill="both", expand=True)
         t2 = Card(nb)
         nb.add(t2, text="Journal entries")
-        bar = ttk.Frame(t2, style="Card.TFrame")
+        bar = WrapFrame(t2, bg=C.CARD)
         bar.pack(fill="x", pady=(0, 8))
         ttk.Button(bar, text="View lines", command=self._safe(self.view)).pack(side="left")
         ttk.Button(bar, text="Reverse manual journal", command=self._safe(self.reverse)).pack(side="left", padx=6)
@@ -755,7 +802,7 @@ class AccountingPage(Page):
         self.jr.pack(fill="both", expand=True)
         self.t3 = Card(nb)
         nb.add(self.t3, text="Departments")
-        bar = ttk.Frame(self.t3, style="Card.TFrame")
+        bar = WrapFrame(self.t3, bg=C.CARD)
         bar.pack(fill="x", pady=(0, 8))
         ttk.Button(bar, text="New department", style="Primary.TButton", command=self._safe(self.new_dept)).pack(side="left")
         ttk.Button(bar, text="Rename / deactivate", command=self._safe(self.edit_dept)).pack(side="left", padx=6)
@@ -906,7 +953,7 @@ class ReportsPage(Page):
         self.listbox.bind("<<ListboxSelect>>", lambda e: self._select())
         right = Card(body)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        self.params = ttk.Frame(right, style="Card.TFrame")
+        self.params = WrapFrame(right, bg=C.CARD, gap=8)
         self.params.pack(fill="x", pady=(0, 10))
         s, e = date.today().replace(day=1).isoformat(), date.today().isoformat()
         self.start, self.end = tk.StringVar(value=s), tk.StringVar(value=e)
@@ -932,8 +979,11 @@ class ReportsPage(Page):
 
         def add(label, widget):
             nonlocal col
-            ttk.Label(self.params, text=label, style="CardMuted.TLabel").grid(row=0, column=col, sticky="w", padx=(0, 8))
-            widget.grid(row=1, column=col, sticky="w", padx=(0, 8))
+            sub = ttk.Frame(self.params, style="Card.TFrame")
+            ttk.Label(sub, text=label, style="CardMuted.TLabel").pack(anchor="w")
+            widget.pack(in_=sub, anchor="w")
+            widget.lift(sub)
+            sub.pack(side="left")
             col += 1
         if kind.startswith("range"):
             add("From", ttk.Entry(self.params, textvariable=self.start, width=12))
@@ -952,14 +1002,11 @@ class ReportsPage(Page):
             add("Account" if kind == "range_account" else "Contact",
                 ttk.Combobox(self.params, textvariable=self.sel, values=[o[1] for o in self.options],
                              state="readonly", width=40))
-        ttk.Button(self.params, text="Run report", style="Primary.TButton",
-                   command=self._safe(self.run)).grid(row=1, column=col)
+        add(" ", ttk.Button(self.params, text="Run report", style="Primary.TButton", command=self._safe(self.run)))
         if kind.startswith("range"):
-            q = ttk.Frame(self.params, style="Card.TFrame")
-            q.grid(row=2, column=0, columnspan=col + 1, sticky="w", pady=(8, 0))
             for text, fn in [("This month", self._this_month), ("Last month", self._last_month),
                              ("This year", self._this_year)]:
-                ttk.Button(q, text=text, command=fn).pack(side="left", padx=(0, 4))
+                add(" ", ttk.Button(self.params, text=text, command=fn))
         self.run()
 
     def _this_month(self):
@@ -1234,8 +1281,8 @@ class SettingsPage(Page):
         nb.add(t, text="Company")
         self.co_lbl = ttk.Label(t, text="", style="Card.TLabel", justify="left")
         self.co_lbl.pack(anchor="w")
-        bar = ttk.Frame(t, style="Card.TFrame")
-        bar.pack(anchor="w", pady=10)
+        bar = WrapFrame(t, bg=C.CARD)
+        bar.pack(fill="x", pady=10)
         ttk.Button(bar, text="Edit company details", style="Primary.TButton",
                    command=self._safe(self.edit_company)).pack(side="left")
         ttk.Button(bar, text="Upload logo...", command=self._safe(self.upload_logo)).pack(side="left", padx=6)
@@ -1243,14 +1290,14 @@ class SettingsPage(Page):
         # bank details
         t = Card(nb, "Bank details printed on invoices, quotations, receipts and statements")
         nb.add(t, text="Bank details")
-        grid = ttk.Frame(t, style="Card.TFrame")
-        grid.pack(anchor="w")
+        grid = WrapFrame(t, bg=C.CARD, gap=28)
+        grid.pack(fill="x")
         self.bank_vars = []
         labels = [("name", "Bank"), ("branch", "Branch"), ("account_name", "Account name"),
                   ("account_no", "Account number")]
         for n in range(3):
             col = ttk.Frame(grid, style="Card.TFrame")
-            col.grid(row=0, column=n, sticky="n", padx=(0, 28))
+            col.pack(side="left")
             ttk.Label(col, text=f"BANK {n + 1}" + ("" if n < 2 else " (optional)"), style="Card.TLabel",
                       font=f(10, "bold"), foreground=C.EMERALD).pack(anchor="w", pady=(0, 6))
             vs = {}
@@ -1268,7 +1315,7 @@ class SettingsPage(Page):
         # users
         t = Card(nb)
         nb.add(t, text="Users")
-        bar = ttk.Frame(t, style="Card.TFrame")
+        bar = WrapFrame(t, bg=C.CARD)
         bar.pack(fill="x", pady=(0, 8))
         ttk.Button(bar, text="New user", style="Primary.TButton", command=self._safe(self.new_user)).pack(side="left")
         ttk.Button(bar, text="Edit user", command=self._safe(self.edit_user)).pack(side="left", padx=6)
@@ -1291,8 +1338,8 @@ class SettingsPage(Page):
         nb.add(t, text="Backup and restore")
         ttk.Label(t, text="Back up at least once a day and keep a copy off this computer (flash disk or cloud).",
                   style="CardMuted.TLabel").pack(anchor="w")
-        bar = ttk.Frame(t, style="Card.TFrame")
-        bar.pack(anchor="w", pady=10)
+        bar = WrapFrame(t, bg=C.CARD)
+        bar.pack(fill="x", pady=10)
         ttk.Button(bar, text="Back up now", style="Primary.TButton", command=self._safe(self.backup)).pack(side="left")
         ttk.Button(bar, text="Back up to folder...", command=self._safe(self.backup_to)).pack(side="left", padx=6)
         ttk.Button(bar, text="Restore from backup...", command=self._safe(self.restore)).pack(side="left")
@@ -1303,8 +1350,8 @@ class SettingsPage(Page):
         nb.add(t, text="Period close")
         self.lock_lbl = ttk.Label(t, text="", style="Card.TLabel")
         self.lock_lbl.pack(anchor="w")
-        bar = ttk.Frame(t, style="Card.TFrame")
-        bar.pack(anchor="w", pady=10)
+        bar = WrapFrame(t, bg=C.CARD)
+        bar.pack(fill="x", pady=10)
         ttk.Button(bar, text="Set lock date...", command=self._safe(self.lock)).pack(side="left")
         ttk.Button(bar, text="Close financial year...", style="Primary.TButton",
                    command=self._safe(self.close_year)).pack(side="left", padx=6)
@@ -1383,8 +1430,8 @@ class SettingsPage(Page):
         for r, (k, v) in enumerate(rows):
             ttk.Label(g, text=k, style="CardMuted.TLabel").grid(row=r, column=0, sticky="w", pady=2, padx=(0, 20))
             ttk.Label(g, text=v, style="Card.TLabel", font=f(10, "bold")).grid(row=r, column=1, sticky="w")
-        bar = ttk.Frame(self.lic_body, style="Card.TFrame")
-        bar.pack(anchor="w", pady=12)
+        bar = WrapFrame(self.lic_body, bg=C.CARD)
+        bar.pack(fill="x", pady=12)
         ttk.Button(bar, text="Enter renewal key", style="Primary.TButton",
                    command=self.app.enter_key).pack(side="left")
         ttk.Button(bar, text="Copy Machine ID", command=self.copy_mid).pack(side="left", padx=6)
@@ -1416,6 +1463,10 @@ class SettingsPage(Page):
             ("email", "Email", "entry", None, co["email"]), ("tpin", "TPIN", "entry", None, co["tpin"]),
             ("vat_rate", "VAT rate (%)", "number", None, co["vat_rate"]),
             ("tourism_levy_rate", "Tourism levy (%) on sales", "number", None, co["tourism_levy_rate"] or 0),
+            ("wht_rate", "Withholding tax (%) offered on invoices", "number", None, self.books.wht_rate),
+            ("claim_input_vat", "VAT on purchases", "combo",
+             [("0", "No VAT on purchases (full amount is the cost)"),
+              ("1", "Claim VAT on purchases from MRA")], self.books.setting("claim_input_vat", "0")),
             ("profit_method", "How profit is calculated", "combo",
              [("expense", "From expenses: stock is an expense when bought"),
               ("cogs", "From cost of sales: stock is an expense when sold")],
@@ -1434,6 +1485,8 @@ class SettingsPage(Page):
 
     def _save_company(self, v):
         method = v.pop("profit_method")
+        if not 0 <= float(v.get("wht_rate") or 0) < 100:
+            raise AccError("The withholding tax rate must be between 0 and 100 percent.")
         for k in ("inv_start", "quote_start"):
             if not str(v[k]).strip().isdigit():
                 raise AccError("Next numbers must be whole numbers, for example 1878.")

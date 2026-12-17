@@ -33,6 +33,7 @@ def new_books(industry="Hospitality (hotel, lodge, restaurant)", status=None, le
     b.setup_company("Thunzi Executive Lodge", industry, "admin", "secret123", tpin="12345678")
     b.set_setting("tourism_levy_rate", levy)
     b.set_setting("profit_method", method)
+    b.set_setting("claim_input_vat", "1")  # older tests were written with input VAT claimed
     b.login("admin", "secret123")
     return b
 
@@ -426,6 +427,67 @@ def test_delete_documents_and_tax_reports():
     tb = b.trial_balance()
     assert abs(tb["total_debit"] - tb["total_credit"]) < 0.01
     assert b.balance_sheet("2026-12-31")["balanced"]
+
+
+def test_levy_only_for_hospitality():
+    for industry, rate in (("Hospitality (hotel, lodge, restaurant)", 1.0), ("General business", 0.0),
+                           ("Professional services", 0.0)):
+        d = tempfile.mkdtemp()
+        b = Books(Path(d) / "t.nacc")
+        b.setup_company("Co", industry, "admin", "secret123")
+        b.login("admin", "secret123")
+        assert b.levy_rate == rate, (industry, b.levy_rate)
+        cust = b.save_contact("customer", "C")
+        inc = b.one("SELECT id FROM accounts WHERE type='income' ORDER BY code")["id"]
+        inv = b.create_invoice("sale", cust, date.today().isoformat(),
+                               [{"account_id": inc, "qty": 1, "unit_price": 1000, "vat_rate": 17.5}])
+        assert b.invoice(inv)["levy"] == (10.0 if rate else 0.0)
+        names = [r["name"] for r in b.tax_liability("2000-01-01", "2100-01-01")["rows"]]
+        assert any("Tourism" in n for n in names) == bool(rate)
+
+
+def test_no_vat_on_purchases():
+    d = tempfile.mkdtemp()
+    b = Books(Path(d) / "t.nacc")
+    b.setup_company("Co", "General business", "admin", "secret123")
+    b.login("admin", "secret123")
+    assert not b.claims_input_vat
+    sup = b.save_contact("supplier", "S")
+    bank = acc(b, "1010")
+    vin = b.account_by_subtype("vat_input")["id"]
+    bill = b.create_invoice("bill", sup, "2026-08-05",
+                            [{"account_id": acc(b, "6900"), "qty": 1, "unit_price": 117500, "vat_rate": 17.5}])
+    i = b.invoice(bill)
+    assert (i["vat"], i["total"]) == (0, 117500) and b.balance(acc(b, "6900")) == 117500
+    b.record_expense("2026-08-06", bank, [{"account_id": acc(b, "6110"), "amount": 58750, "vat_rate": 17.5}],
+                     payee="ESCOM")
+    assert b.balance(acc(b, "6110")) == 58750 and b.balance(vin) == 0
+    t = b.tax_liability("2026-08-01", "2026-08-31")
+    assert t["input_vat"] == 0
+    assert any(r["name"] == "NO TAX PURCHASE" for r in t["rows"])
+    # switching it on restores input VAT for new purchases
+    b.set_setting("claim_input_vat", "1")
+    b.record_expense("2026-08-07", bank, [{"account_id": acc(b, "6110"), "amount": 11750, "vat_rate": 17.5}])
+    assert b.balance(vin) == 1750
+
+
+def test_pdf_documents():
+    from nolima_acc import pdfdocs, printing
+    b = new_books(levy=1)
+    cust = b.save_contact("customer", "Ministry of Health", address="P.O. Box 30377\nLilongwe 3")
+    q = b.create_quote(cust, "2026-09-16", [{"account_id": acc(b, "4030"), "description": "Hall hire", "qty": 5,
+                                            "unit_price": 150000, "vat_rate": 17.5, "line_date": "21/09/2026"}])
+    inv = b.convert_quote(q, "2026-09-20")
+    pid = b.record_payment("receipt", cust, "2026-09-25", acc(b, "1010"), 300000, {inv: 300000})
+    d = Path(tempfile.mkdtemp())
+    for kind, i in (("quote", q), ("invoice", inv), ("receipt", pid)):
+        name, _ = printing.document_info(b, kind, i)
+        out = printing.save_pdf(b, kind, i, d / name)
+        data = out.read_bytes()
+        assert data[:5] == b"%PDF-" and len(data) > 1500, (kind, len(data))
+    assert printing.document_info(b, "quote", q)[0].startswith("Quotation ")
+    out = pdfdocs.statement_pdf(b, cust, "2026-01-01", "2026-12-31", d / "s.pdf")
+    assert out.read_bytes()[:5] == b"%PDF-"
 
 
 def test_upgrade_old_company_file():

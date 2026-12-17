@@ -2,7 +2,7 @@
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
@@ -94,8 +94,10 @@ COLUMNS = {
     "invoice_lines": [("discount_pct", "REAL DEFAULT 0"), ("discount_amt", "REAL DEFAULT 0"),
                       ("levy", "REAL DEFAULT 0"), ("line_date", "TEXT DEFAULT ''")],
     "quote_lines": [("line_date", "TEXT DEFAULT ''")],
-    "invoices": [("discount", "REAL DEFAULT 0"), ("levy", "REAL DEFAULT 0"), ("wht", "REAL DEFAULT 0")],
-    "payments": [("wht", "REAL DEFAULT 0")],
+    "invoices": [("discount", "REAL DEFAULT 0"), ("levy", "REAL DEFAULT 0"), ("wht", "REAL DEFAULT 0"),
+                 ("wht_rate", "REAL DEFAULT 0"), ("revision", "INTEGER DEFAULT 0"), ("edited_at", "TEXT")],
+    "payments": [("wht", "REAL DEFAULT 0"), ("revision", "INTEGER DEFAULT 0"), ("edited_at", "TEXT")],
+    "quotes": [("revision", "INTEGER DEFAULT 0"), ("edited_at", "TEXT")],
 }
 
 INDEXES = """

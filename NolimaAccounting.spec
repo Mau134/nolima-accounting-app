@@ -3,6 +3,8 @@
 # Output: dist/NolimaAccounting/NolimaAccounting.exe (folder build: starts fast, easy to update)
 import re
 import sys
+
+from PyInstaller.utils.hooks import collect_submodules
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
@@ -30,6 +32,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "assets"), "assets")],
     hiddenimports=["cryptography.hazmat.primitives.asymmetric.ed25519", "PIL._tkinter_finder"]
+    + collect_submodules("reportlab.pdfbase") + collect_submodules("reportlab.platypus")
     + (["winreg"] if sys.platform == "win32" else []),
     # the licence generator and its private key must never be packaged
     excludes=["license_generator", "nolima_license_generator", "pytest", "tests"],
