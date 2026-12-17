@@ -79,7 +79,8 @@ class App:
             side.delete("all")
             side.create_image(0, 0, image=state["img"], anchor="nw")
             cx = w / 2
-            draw_logo(side, cx - 29, box[1] + 44, 1.55)
+            side._logo_refs = []
+            draw_logo(side, cx - 38, box[1] + 40, 87)
             side.create_text(cx, box[1] + 158, text="Nolima Accounting", fill="white", font=f(22, "bold"))
             side.create_text(cx, box[1] + 192, text=subtitle or "Professional accounting for every business",
                              fill="#B9E6D4", font=f(10))
@@ -272,9 +273,9 @@ class App:
         self._compact = None
         head = tk.Frame(side, bg=C.NAVY)
         head.pack(fill="x", pady=(20, 24), padx=18)
-        cv = tk.Canvas(head, bg=C.NAVY, highlightthickness=0, width=40, height=58)
+        cv = tk.Canvas(head, bg=C.NAVY, highlightthickness=0, width=44, height=52)
         cv.pack(side="left")
-        draw_logo(cv, 1, 2, 1.0)
+        draw_logo(cv, 0, 1, 50)
         t = tk.Frame(head, bg=C.NAVY)
         t.pack(side="left", padx=10)
         tk.Label(t, text="Nolima", bg=C.NAVY, fg="white", font=f(16, "bold")).pack(anchor="w")
@@ -693,7 +694,13 @@ def run():
         from ..config import resource_path
         ico = resource_path("assets", "nolima.ico")
         if ico.exists():
-            root.iconbitmap(str(ico))
+            root.iconbitmap(default=str(ico))      # default: dialogs and other windows get it too
+    except Exception:
+        pass
+    try:        # crisp logo in the title bar and taskbar (and on systems without .ico support)
+        from . import art
+        root._logo_icons = [art.logo_photo(h) for h in (64, 32, 16)]
+        root.iconphoto(True, *root._logo_icons)
     except Exception:
         pass
     App(root)

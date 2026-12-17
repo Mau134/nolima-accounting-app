@@ -75,6 +75,51 @@ def stretch9(img, b, W, H):
     return out
 
 
+# ---------------------------------------------------------------- Nolima logo
+LOGO_RIM, LOGO_NAVY, LOGO_N = (31, 154, 110), (16, 41, 74), (43, 179, 126)
+_logo_cache = {}
+
+
+def _bez(p0, c, p1, n=24):
+    return [((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * c[0] + t * t * p1[0],
+             (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * c[1] + t * t * p1[1]) for t in (i / n for i in range(n + 1))]
+
+
+def _shield(inset):
+    """Shield outline in the logo's 56 x 64 design units, moved inwards by `inset`."""
+    i = inset
+    top, sy, l, r, bot = 1.5 + i * 1.25, 10 + i * 0.75, 1.5 + i, 54.5 - i, 62.5 - i * 1.3
+    return ([(28, top), (r, sy), (r, 34)] + _bez((r, 34), (r, 52 - i * 0.4), (28, bot))[1:] +
+            _bez((28, bot), (l, 52 - i * 0.4), (l, 34))[1:] + [(l, sy)])
+
+
+def logo_img(height):
+    """The Nolima logo (navy shield, emerald rim, emerald N) drawn sharp at any height. Width = height * 7/8."""
+    height = max(8, int(round(height)))
+    if height in _logo_cache:
+        return _logo_cache[height]
+    k = height / 64 * SS
+    W, H = int(round(56 * k)), int(round(64 * k))
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    pts = lambda poly: [(x * k, y * k) for x, y in poly]
+    outer = pts(_shield(0))
+    d.polygon(outer, fill=LOGO_RIM)
+    d.line(outer[2:] + outer[:3], fill=LOGO_RIM, width=max(1, int(1.4 * k)), joint="curve")   # soft corners
+    d.polygon(pts(_shield(3.2)), fill=LOGO_NAVY)
+    # the N: two stems with softly rounded ends, joined by a diagonal bar (inner corners stay crisp)
+    for x0 in (16.0, 35.4):
+        d.rounded_rectangle([x0 * k, 19.0 * k, (x0 + 4.6) * k, 48.0 * k], 1.4 * k, fill=LOGO_N)
+    d.line([(18.3 * k, 22.1 * k), (37.7 * k, 44.9 * k)], fill=LOGO_N, width=int(round(4.6 * k)))
+    out = img.resize((max(1, round(W / SS)), height), Image.LANCZOS)
+    _logo_cache[height] = out
+    return out
+
+
+def logo_photo(height):
+    return photo(logo_img(height))
+
+
 # ---------------------------------------------------------------- glyphs
 def _glyph(d, name, s, col):
     """Draw a simple line icon filling an s x s area (already supersampled)."""

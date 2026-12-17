@@ -7,17 +7,15 @@ from .. import config as C
 from .theme import f, money
 
 
-def draw_logo(canvas, x, y, s=1.0):
-    """Nolima shield with networked N (same mark as Nolima Store)."""
-    pts = [x, y + 8 * s, x + 19 * s, y, x + 38 * s, y + 8 * s, x + 38 * s, y + 30 * s,
-           x + 19 * s, y + 54 * s, x, y + 30 * s]
-    canvas.create_polygon(pts, fill=C.EMERALD, outline="", smooth=False)
-    n = [(x + 11 * s, y + 40 * s), (x + 11 * s, y + 14 * s), (x + 27 * s, y + 40 * s), (x + 27 * s, y + 14 * s)]
-    for a, b in zip(n, n[1:]):
-        canvas.create_line(*a, *b, fill="white", width=max(2, int(2.6 * s)))
-    for px, py in n:
-        r = 3 * s
-        canvas.create_oval(px - r, py - r, px + r, py + r, fill="white", outline="")
+def draw_logo(canvas, x, y, height=56):
+    """Draw the Nolima logo (shield with N) with its top-left corner at x, y. Returns its width."""
+    from . import art
+    img = art.logo_photo(height)
+    canvas.create_image(x, y, image=img, anchor="nw")
+    if not hasattr(canvas, "_logo_refs"):
+        canvas._logo_refs = []          # Tk drops images that Python no longer holds
+    canvas._logo_refs.append(img)
+    return img.width()
 
 
 def error(parent, msg, title="Nolima Accounting"):
