@@ -8,7 +8,7 @@ from pathlib import Path
 from . import config as C
 
 CSS = f"""
-body{{font-family:'Space Grotesk','Segoe UI',Arial,sans-serif;color:{C.NAVY};margin:32px;font-size:13px}}
+body{{font-family:'Inter','Segoe UI',Arial,sans-serif;color:{C.NAVY};margin:32px;font-size:13px}}
 .hdr{{display:flex;justify-content:space-between;border-bottom:3px solid {C.EMERALD};padding-bottom:14px}}
 h1{{margin:0;font-size:22px}} h2{{margin:0;color:{C.EMERALD};font-size:26px;text-align:right}}
 .muted{{color:{C.MUTED}}} table{{width:100%;border-collapse:collapse;margin-top:18px}}

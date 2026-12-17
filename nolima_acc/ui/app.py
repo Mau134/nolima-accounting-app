@@ -309,9 +309,14 @@ class App:
         self._foot_name.pack(anchor="w")
         self._foot_role = tk.Label(foot, text=u["role"], bg=C.NAVY, fg="#8CA3BA", font=f(9))
         self._foot_role.pack(anchor="w")
-        lo = tk.Label(foot, text="Sign out", bg=C.NAVY, fg="#9FD4BF", font=f(9, "underline"), cursor="hand2")
-        lo.pack(anchor="w", pady=(6, 0))
-        lo.bind("<Button-1>", lambda e: self.sign_out())
+        # Log out: a real button (rounded, icon + label; icon only when the menu is narrow)
+        lo = tk.Canvas(foot, width=204, height=40, bg=C.NAVY, highlightthickness=0, cursor="hand2")
+        lo.pack(anchor="w", pady=(12, 0))
+        self._lo, self._lo_imgs = lo, {}
+        lo.bind("<Enter>", lambda e: self._paint_logout(True))
+        lo.bind("<Leave>", lambda e: self._paint_logout(False))
+        lo.bind("<Button-1>", lambda e: self.confirm_sign_out())
+        self._paint_logout()
 
         self._foot = foot
         first_nav = next(iter(self.nav_btns.values()))["canvas"]
@@ -339,6 +344,35 @@ class App:
             self.root.after(500, self.force_password_change)
         self.root.after(4000, self.start_update_checks)
 
+    def _paint_logout(self, hover=False):
+        c = getattr(self, "_lo", None)
+        if c is None or not c.winfo_exists():
+            return
+        compact = bool(self._compact)
+        w = 56 if compact else 204
+        key = (w, hover)
+        if key not in self._lo_imgs:
+            fill, line = ("#B4233C", "#D9415A") if hover else ("#16365A", "#2C5079")
+            self._lo_imgs[key] = self.art.photo(self.art.rounded(w, 40, 12, fill, line))
+        c.configure(width=w)
+        c.delete("all")
+        c.create_image(0, 0, image=self._lo_imgs[key], anchor="nw")
+        col = "#FFFFFF" if hover else "#D5E1EC"
+        x, y = (w / 2 - 8 if compact else 18), 20
+        # door bracket with an arrow leaving it
+        c.create_line(x + 7, y - 9, x, y - 9, x, y + 9, x + 7, y + 9, fill=col, width=2, joinstyle="round",
+                      capstyle="round")
+        c.create_line(x + 5, y, x + 17, y, fill=col, width=2, capstyle="round")
+        c.create_line(x + 12, y - 5, x + 17, y, x + 12, y + 5, fill=col, width=2, joinstyle="round",
+                      capstyle="round")
+        if not compact:
+            c.create_text(x + 30, y, text="Log out", anchor="w", fill=col, font=f(10, "bold"))
+
+    def confirm_sign_out(self):
+        if confirm(self.root, "Log out of Nolima Accounting?\n\nYour work is saved; you will need your password "
+                              "to sign in again.", "Log out"):
+            self.sign_out()
+
     def _on_resize(self, _e):
         """Narrow windows (small screens or large Windows scaling): the menu shows icons only."""
         if not getattr(self, "side", None) or not self.side.winfo_exists():
@@ -362,6 +396,7 @@ class App:
             self._head.pack_configure(padx=18)
             self._foot_name.pack(anchor="w", before=self._foot.winfo_children()[-1])
             self._foot_role.pack(anchor="w", before=self._foot.winfo_children()[-1])
+        self._paint_logout()
         for name, b in self.nav_btns.items():
             c = b["canvas"]
             c.configure(width=76 if compact else 240)

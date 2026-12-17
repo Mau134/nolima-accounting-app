@@ -1,4 +1,4 @@
-"""Look and feel: Nolima navy/emerald, Space Grotesk (bundled) with Segoe UI fallback."""
+"""Look and feel: Nolima navy/emerald, Inter (bundled, SIL Open Font Licence) with Segoe UI fallback."""
 import os
 import tkinter as tk
 import tkinter.font as tkfont
@@ -10,7 +10,7 @@ FAMILY = "Segoe UI"
 
 
 def load_fonts(root):
-    """Register bundled Space Grotesk privately on Windows; use it if Tk can see it."""
+    """Register the bundled Inter font privately (Windows); use it if Tk can see it."""
     global FAMILY
     fonts_dir = C.resource_path("assets", "fonts")
     if os.name == "nt":
@@ -21,7 +21,7 @@ def load_fonts(root):
         except Exception:
             pass
     families = set(tkfont.families(root))
-    for cand in ("Space Grotesk", "Segoe UI", "Helvetica Neue", "DejaVu Sans", "Arial"):
+    for cand in ("Inter", "Segoe UI", "Helvetica Neue", "DejaVu Sans", "Arial"):
         if cand in families:
             FAMILY = cand
             break
